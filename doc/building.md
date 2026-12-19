@@ -17,6 +17,7 @@ ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
 ./stage3-host/bin/zig build \
   --prefix stage3-wazig \
   -Dtarget=wasm64-wasip3 \
+  -Dcpu=generic+simd128+relaxed_simd+tail_call+wide_arithmetic+extended_const \
   -Denable-llvm=false \
   -Duse-llvm=false \
   -Doptimize=ReleaseSafe \

@@ -108,6 +108,7 @@ jobs:
           "$RUNNER_TEMP/stage3-host/bin/zig" build \
             --prefix "$RUNNER_TEMP/stage3-wazig" \
             -Dtarget=wasm64-wasip3 \
+            -Dcpu=generic+simd128+relaxed_simd+tail_call+wide_arithmetic+extended_const \
             -Denable-llvm=false \
             -Duse-llvm=false \
             -Doptimize=ReleaseSafe \

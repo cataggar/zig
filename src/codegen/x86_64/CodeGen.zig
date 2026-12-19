@@ -174972,7 +174972,24 @@ fn restoreState(self: *CodeGen, state: State, deaths: []const Air.Inst.Index, co
         reg_locks.deinit(allocator);
     };
 
-    for (
+    if (!opts.emit_instructions and opts.update_tracking) {
+        for (0.., self.register_manager.registers) |reg_i, current_slot| {
+            const reg_index: RegisterManager.TrackedIndex = @intCast(reg_i);
+            if (!self.register_manager.isRegIndexFree(reg_index)) {
+                try self.inst_tracking.getPtr(current_slot).?.trackSpill(self, current_slot);
+                self.register_manager.freeRegIndex(reg_index);
+            }
+        }
+        for (0.., state.registers, state.reg_tracking) |reg_i, target_slot, reg_tracking| {
+            const reg_index: RegisterManager.TrackedIndex = @intCast(reg_i);
+            if (!state.free_registers.isSet(reg_index)) {
+                if (std.debug.runtime_safety)
+                    assert(self.inst_tracking.getIndex(target_slot).? < state.inst_tracking_len);
+                self.register_manager.getRegIndexAssumeFree(reg_index, target_slot);
+                self.inst_tracking.getPtr(target_slot).?.trackMaterialize(target_slot, reg_tracking);
+            }
+        }
+    } else for (
         0..,
         self.register_manager.registers,
         state.registers,
