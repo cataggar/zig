@@ -51,11 +51,36 @@ def encode_uleb128(val: int) -> bytes:
             return bytes(out)
 
 
+def extract_largest_core_module(data: bytes) -> bytes | None:
+    """For a WebAssembly Component (version 0x0001000d), return the largest embedded core module."""
+    if len(data) < 8 or data[:4] != b"\x00asm" or data[4:8] != b"\x0d\x00\x01\x00":
+        return None
+    pos = 8
+    best: bytes | None = None
+    while pos < len(data):
+        sec_id = data[pos]
+        pos += 1
+        sec_len, pos = read_uleb128(data, pos)
+        sec_end = pos + sec_len
+        if sec_id == 1:  # Component section 1 = core:module
+            chunk = data[pos:sec_end]
+            if len(chunk) >= 8 and chunk[:4] == b"\x00asm" and chunk[4:8] == b"\x01\x00\x00\x00":
+                if best is None or len(chunk) > len(best):
+                    best = chunk
+        pos = sec_end
+    return best
+
+
 def parse_wasm_functions(wasm_path: Path) -> tuple[dict[str, bytes], int | None]:
-    """Return (func_name -> raw_body_bytes, proc_exit_import_index) from a core .wasm file."""
-    data = wasm_path.read_bytes()
-    if len(data) < 8 or data[:4] != b"\x00asm":
-        raise ValueError(f"{wasm_path} is not a valid core WebAssembly module")
+    """Return (func_name -> raw_body_bytes, proc_exit_import_index) from a core .wasm or Component."""
+    raw = wasm_path.read_bytes()
+    if len(raw) < 8 or raw[:4] != b"\x00asm":
+        raise ValueError(f"{wasm_path} is not a valid WebAssembly module or component")
+
+    is_component = raw[4:8] == b"\x0d\x00\x01\x00"
+    data = extract_largest_core_module(raw) if is_component else raw
+    if data is None:
+        return {}, None
 
     pos = 8
     num_func_imports = 0
@@ -130,16 +155,20 @@ def parse_wasm_functions(wasm_path: Path) -> tuple[dict[str, bytes], int | None]
         fidx = num_func_imports + i
         fname = names.get(fidx, f"<wasm function {fidx}>")
         func_map[fname] = body
-    return func_map, proc_exit_idx
+    return func_map, (None if is_component else proc_exit_idx)
 
 
 def patch_proc_exit_for_profiling(in_wasm: Path, out_wasm: Path) -> bool:
     """
     Replace `call $proc_exit; unreachable` (`0x10 <idx> 0x00`) in the Code section with
     `drop; return; unreachable` (`0x1a 0x0f 0x00`) so `_start` returns cleanly and
-    Wasmtime flushes its `--profile=guest` profile JSON.
+    Wasmtime flushes its `--profile=guest` profile JSON. Components are passed through unchanged.
     """
-    data = bytearray(in_wasm.read_bytes())
+    raw = in_wasm.read_bytes()
+    if len(raw) >= 8 and raw[4:8] == b"\x0d\x00\x01\x00":
+        out_wasm.write_bytes(raw)
+        return False
+    data = bytearray(raw)
     _, proc_exit_idx = parse_wasm_functions(in_wasm)
     if proc_exit_idx is None or proc_exit_idx >= 128:
         out_wasm.write_bytes(data)

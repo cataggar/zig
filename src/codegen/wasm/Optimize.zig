@@ -4402,6 +4402,20 @@ fn Pass(comptime Inst: type) type {
                             changed = true;
                             continue;
                         }
+
+                        // Pattern 3: `block (.empty)` whose body is `<straight-line +1 cond>; br_if 0; br K` (K >= 1).
+                        // Rewrites to `<cond>; i32.eqz; br_if (K - 1)` so `simplifyLocals` and `foldConstants`
+                        // can eliminate the wrapper block, temp local, and invert the comparison directly.
+                        if (inst.data.block_type == .empty) {
+                            if (matchCondBrBlock(body, mir_extra.items)) |m| {
+                                try out.appendSlice(gpa, body[0..m.cond_end]);
+                                try out.append(gpa, .{ .tag = .i32_eqz, .data = .{ .tag = {} } });
+                                try out.append(gpa, .{ .tag = .br_if, .data = .{ .label = m.br_target - 1 } });
+                                i = end_idx + 1;
+                                changed = true;
+                                continue;
+                            }
+                        }
                     }
                 }
 
@@ -4410,6 +4424,34 @@ fn Pass(comptime Inst: type) type {
             }
 
             return changed;
+        }
+
+        fn matchCondBrBlock(body: []const Inst, mir_extra: []const u32) ?struct { cond_end: usize, br_target: u32 } {
+            const last = prevNonDbgIndex(body, body.len) orelse return null;
+            if (body[last].tag != .br or body[last].data.label < 1) return null;
+            const prev = prevNonDbgIndex(body, last) orelse return null;
+            if (body[prev].tag != .br_if or body[prev].data.label != 0) return null;
+
+            const cond_slice = body[0..prev];
+            if (cond_slice.len == 0) return null;
+
+            var height: i32 = 0;
+            for (cond_slice) |sub| {
+                if (sub.tag == .dbg_line) continue;
+                switch (sub.tag) {
+                    .local_set, .drop => {
+                        if (height < 1) return null;
+                        height -= 1;
+                    },
+                    else => {
+                        const pops = singlePushInstPops(sub, mir_extra) orelse return null;
+                        if (height < pops) return null;
+                        height = height - pops + 1;
+                    },
+                }
+            }
+            if (height != 1) return null;
+            return .{ .cond_end = prev, .br_target = body[last].data.label };
         }
 
         fn findSoleBr0(body: []const Inst) ?usize {
@@ -4570,18 +4612,26 @@ fn Pass(comptime Inst: type) type {
         ) Allocator.Error!void {
             if (mir_locals.items.len == 0) return;
 
-            const remap = try gpa.alloc(u32, mir_locals.items.len);
+            const n_locals = mir_locals.items.len;
+            const remap = try gpa.alloc(u32, n_locals);
             defer gpa.free(remap);
             @memset(remap, std.math.maxInt(u32));
 
-            if (bottom_stack_local) |bsl| {
+            const use_counts = try gpa.alloc(u32, n_locals);
+            defer gpa.free(use_counts);
+            @memset(use_counts, 0);
+
+            const bsl_slot: ?usize = if (bottom_stack_local) |bsl| blk: {
                 assert(bsl.* >= wasm_param_count);
-                remap[bsl.* - wasm_param_count] = 0;
-            }
-            if (sp_local) |spl| {
+                break :blk bsl.* - wasm_param_count;
+            } else null;
+            const spl_slot: ?usize = if (sp_local) |spl| blk: {
                 assert(spl.* >= wasm_param_count);
-                remap[spl.* - wasm_param_count] = 0;
-            }
+                break :blk spl.* - wasm_param_count;
+            } else null;
+
+            if (bsl_slot) |s| use_counts[s] = std.math.maxInt(u32);
+            if (spl_slot) |s| use_counts[s] = std.math.maxInt(u32) - 1;
 
             const tags = mir_instructions.items(.tag);
             const datas = mir_instructions.items(.data);
@@ -4590,8 +4640,8 @@ fn Pass(comptime Inst: type) type {
                     .local_get, .local_set, .local_tee => {
                         if (data.local >= wasm_param_count) {
                             const slot = data.local - wasm_param_count;
-                            if (slot < remap.len) {
-                                remap[slot] = 0;
+                            if (slot < n_locals) {
+                                use_counts[slot] +|= 1;
                             }
                         }
                     },
@@ -4599,26 +4649,36 @@ fn Pass(comptime Inst: type) type {
                 }
             }
 
+            var live_slots = try gpa.alloc(u32, n_locals);
+            defer gpa.free(live_slots);
             var counts: [5]u32 = @splat(0);
-            for (mir_locals.items, remap) |vt, slot_remap| {
-                if (slot_remap == 0) {
+            var live_len: usize = 0;
+            for (mir_locals.items, use_counts, 0..) |vt, uses, slot| {
+                if (uses > 0) {
                     counts[valtypeBucket(vt)] += 1;
+                    live_slots[live_len] = @intCast(slot);
+                    live_len += 1;
                 }
             }
 
-            var next_idx: [5]u32 = undefined;
-            var total_live: u32 = 0;
-            for (&next_idx, counts) |*dst, c| {
-                dst.* = wasm_param_count + total_live;
-                total_live += c;
-            }
-
-            for (mir_locals.items, remap) |vt, *slot_remap| {
-                if (slot_remap.* == 0) {
-                    const b = valtypeBucket(vt);
-                    slot_remap.* = next_idx[b];
-                    next_idx[b] += 1;
+            // Sort live locals by Valtype bucket ascending (keeps RLE local decls <= 5 runs),
+            // and within each bucket by use frequency descending so the hottest locals receive
+            // 1-byte ULEB128 indices (< 128).
+            const SortCtx = struct {
+                locals: []const std.wasm.Valtype,
+                uses: []const u32,
+                fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+                    const ba = valtypeBucket(ctx.locals[a]);
+                    const bb = valtypeBucket(ctx.locals[b]);
+                    if (ba != bb) return ba < bb;
+                    if (ctx.uses[a] != ctx.uses[b]) return ctx.uses[a] > ctx.uses[b];
+                    return a < b;
                 }
+            };
+            std.mem.sort(u32, live_slots[0..live_len], SortCtx{ .locals = mir_locals.items, .uses = use_counts }, SortCtx.lessThan);
+
+            for (live_slots[0..live_len], 0..) |slot, new_pos| {
+                remap[slot] = wasm_param_count + @as(u32, @intCast(new_pos));
             }
 
             var write_pos: usize = 0;
@@ -4626,8 +4686,8 @@ fn Pass(comptime Inst: type) type {
                 @memset(mir_locals.items[write_pos..][0..c], vt);
                 write_pos += c;
             }
-            assert(write_pos == total_live);
-            mir_locals.shrinkRetainingCapacity(total_live);
+            assert(write_pos == live_len);
+            mir_locals.shrinkRetainingCapacity(live_len);
 
             if (bottom_stack_local) |bsl| {
                 bsl.* = remap[bsl.* - wasm_param_count];
@@ -4641,7 +4701,7 @@ fn Pass(comptime Inst: type) type {
                     .local_get, .local_set, .local_tee => {
                         if (data.local >= wasm_param_count) {
                             const slot = data.local - wasm_param_count;
-                            if (slot < remap.len) {
+                            if (slot < n_locals) {
                                 data.local = remap[slot];
                             }
                         }
@@ -8120,6 +8180,103 @@ test "f16 soft-promotion optimizations: constant folding, redundant extend CSE, 
             }
         }
         try testing.expect(found_const_4);
+    }
+}
+
+test "cond_br wrapper block folding and frequency-sorted compactLocals (#245)" {
+    // 1. `<cmp>; local.set T; block { local.get T; br_if 0; br 1; end }` collapses to `<inverted_cmp>; br_if 0`
+    {
+        var m: TestMir = .{};
+        defer m.deinit();
+
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 0);
+        try m.addLocal(.local_get, 1);
+        try m.addTag(.i32_ge_u);
+        try m.addLocal(.local_set, 2);
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 2);
+        try m.addLabel(.br_if, 0);
+        try m.addLabel(.br, 1);
+        try m.addTag(.end);
+        try m.addI32(1);
+        try m.addTag(.@"return");
+        try m.addTag(.end);
+        try m.addI32(0);
+        try m.addTag(.@"return");
+        try m.finishFunc();
+        try m.run();
+
+        var block_count: usize = 0;
+        var has_lt_u = false;
+        var has_br_if_0 = false;
+        for (m.instructions.items(.tag), m.instructions.items(.data)) |t, d| {
+            if (t == .block) block_count += 1;
+            if (t == .i32_lt_u) has_lt_u = true;
+            if (t == .br_if and d.label == 0) has_br_if_0 = true;
+            // Temp local 2 and inner `br 1` must be gone.
+            if (t == .local_get or t == .local_set or t == .local_tee) {
+                try testing.expect(d.local != 2);
+            }
+        }
+        try testing.expectEqual(@as(usize, 1), block_count);
+        try testing.expect(has_lt_u);
+        try testing.expect(has_br_if_0);
+    }
+
+    // 2. Float comparison is NOT inverted (NaN-safe `f32_lt; i32_eqz; br_if 0`)
+    {
+        var m: TestMir = .{};
+        defer m.deinit();
+
+        try m.addBlock(.block, .empty);
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 0);
+        try m.addLocal(.local_get, 1);
+        try m.addTag(.f32_lt);
+        try m.addLabel(.br_if, 0);
+        try m.addLabel(.br, 1);
+        try m.addTag(.end);
+        try m.addI32(1);
+        try m.addTag(.@"return");
+        try m.addTag(.end);
+        try m.addI32(0);
+        try m.addTag(.@"return");
+        try m.finishFunc();
+        try m.run();
+
+        var has_f32_lt = false;
+        var has_eqz = false;
+        for (m.instructions.items(.tag)) |t| {
+            if (t == .f32_lt) has_f32_lt = true;
+            if (t == .i32_eqz) has_eqz = true;
+        }
+        try testing.expect(has_f32_lt);
+        try testing.expect(has_eqz);
+    }
+
+    // 3. compactLocals sorts locals within each Valtype bucket by use frequency descending
+    {
+        var m: TestMir = .{};
+        defer m.deinit();
+
+        var locals: std.ArrayList(std.wasm.Valtype) = .empty;
+        defer locals.deinit(testing.allocator);
+        try locals.appendSlice(testing.allocator, &.{ .i32, .i32 });
+
+        // local 0 (slot 0): 1 use; local 1 (slot 1): 4 uses -> slot 1 should move to index 0
+        try m.addLocal(.local_set, 0);
+        try m.addLocal(.local_set, 1);
+        try m.addLocal(.local_get, 1);
+        try m.addLocal(.local_get, 1);
+        try m.addLocal(.local_get, 1);
+        try m.finishFunc();
+
+        try compactLocals(testing.allocator, &m.instructions, &locals, 0, null, null);
+        const datas = m.instructions.items(.data);
+        try testing.expectEqual(@as(u32, 1), datas[0].local);
+        try testing.expectEqual(@as(u32, 0), datas[1].local);
+        try testing.expectEqual(@as(u32, 0), datas[2].local);
     }
 }
 

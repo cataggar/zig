@@ -277,6 +277,8 @@ bitcast_load_aligns: std.AutoHashMapUnmanaged(Air.Inst.Index, Alignment) = .empt
 readonly_alloc_aliases: std.AutoHashMapUnmanaged(Air.Inst.Index, Air.Inst.Ref) = .empty,
 elided_init_stores: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
 elided_readonly_loads: std.AutoHashMapUnmanaged(Air.Inst.Index, void) = .empty,
+call_copy_args: std.AutoHashMapUnmanaged(Air.Inst.Index, u32) = .empty,
+deferred_union_inits: std.AutoHashMapUnmanaged(Air.Inst.Index, DeferredUnionInit) = .empty,
 current_air_inst: ?Air.Inst.Index = null,
 
 /// When in debug mode, this tracks if no `finishAir` was missed.
@@ -303,6 +305,17 @@ const PromotedSlot = struct {
     fields_start: u32,
     fields_len: u32,
     claimed: bool = false,
+    is_split_eu: bool = false,
+};
+
+const DeferredUnionInit = struct {
+    field_ty: Type,
+    tag_ty: Type,
+    tag_int: WValue = .none,
+    payload_offset: u64 = 0,
+    tag_offset: u64 = 0,
+    tag_size: u64 = 0,
+    payload_is_undef: bool = false,
 };
 
 /// Wasm Value, created when generating an instruction
@@ -480,6 +493,8 @@ pub fn deinit(cg: *CodeGen) void {
     cg.readonly_alloc_aliases.deinit(gpa);
     cg.elided_init_stores.deinit(gpa);
     cg.elided_readonly_loads.deinit(gpa);
+    cg.call_copy_args.deinit(gpa);
+    cg.deferred_union_inits.deinit(gpa);
     cg.mir_instructions.deinit(gpa);
     cg.mir_extra.deinit(gpa);
     cg.mir_locals.deinit(gpa);
@@ -618,6 +633,13 @@ fn popBranch(cg: *CodeGen) void {
     var snapshot = cg.branches.pop().?;
     defer snapshot.deinit(cg.gpa);
     snapshot.restore(cg);
+}
+
+fn canReclaimBranchStack(cg: *const CodeGen) bool {
+    for (cg.blocks.values()) |b| {
+        if (b.value == .stack) return false;
+    }
+    return true;
 }
 
 fn feed(cg: *CodeGen, bt: *Air.Liveness.BigTomb, operand: Air.Inst.Ref) void {
@@ -1846,7 +1868,7 @@ fn restoreStackPointer(cg: *CodeGen) !void {
 /// that points to the position on the virtual stack. This function should be used instead of
 /// moveStack unless a local was already created to store the pointer.
 ///
-fn claimPromotedSlot(cg: *CodeGen, inst: Air.Inst.Index, ty: Type) ?WValue {
+fn claimPromotedSlot(cg: *CodeGen, inst: Air.Inst.Index, ty: Type) InnerError!?WValue {
     const zcu = cg.pt.zcu;
     const slot_idx = cg.promoted_insts.get(inst) orelse return null;
     const slot = &cg.promoted_slots.items[slot_idx];
@@ -1856,6 +1878,13 @@ fn claimPromotedSlot(cg: *CodeGen, inst: Air.Inst.Index, ty: Type) ?WValue {
     if (!type_ok) return null;
     if (slot.size != @as(u32, @intCast(ty.abiSize(zcu)))) return null;
     slot.claimed = true;
+    const fields_start = slot.fields_start;
+    const fields_len = slot.fields_len;
+    for (cg.promoted_fields.items[fields_start..][0..fields_len]) |*f| {
+        if (f.is_read) {
+            f.local = (try cg.allocLocal(f.ty)).local;
+        }
+    }
     return .{ .promoted = .{ .slot = slot_idx, .offset = 0 } };
 }
 
@@ -1908,7 +1937,7 @@ fn allocStack(cg: *CodeGen, ty: Type) !WValue {
     assert(ty.hasRuntimeBits(zcu));
 
     if (cg.current_air_inst) |inst| {
-        if (cg.claimPromotedSlot(inst, ty)) |promoted| return promoted;
+        if (try cg.claimPromotedSlot(inst, ty)) |promoted| return promoted;
     }
 
     const abi_size = std.math.cast(u32, ty.abiSize(zcu)) orelse {
@@ -1924,7 +1953,7 @@ fn allocStack(cg: *CodeGen, ty: Type) !WValue {
 fn allocInt(cg: *CodeGen, int_ty: IntType) !WValue {
     if (int_ty.bits == 128) {
         if (cg.current_air_inst) |inst| {
-            if (cg.claimPromotedSlot(inst, .u128)) |promoted| return promoted;
+            if (try cg.claimPromotedSlot(inst, .u128)) |promoted| return promoted;
         }
     }
     const abi_size = std.math.cast(u32, std.zig.target.intByteSize(cg.target, int_ty.bits)) orelse {
@@ -1956,7 +1985,7 @@ fn allocStackPtr(cg: *CodeGen, inst: Air.Inst.Index) !WValue {
     const ptr_ty = cg.typeOfIndex(inst);
     const pointee_ty = ptr_ty.childType(zcu);
 
-    if (cg.claimPromotedSlot(inst, pointee_ty)) |promoted| return promoted;
+    if (try cg.claimPromotedSlot(inst, pointee_ty)) |promoted| return promoted;
 
     const abi_alignment = ptr_ty.ptrAlignment(zcu);
     const abi_size = std.math.cast(u32, pointee_ty.abiSize(zcu)) orelse {
@@ -3222,6 +3251,9 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
         return cg.fail("TODO implement variadic tail calls for wasm", .{});
     }
     var is_return_call = modifier == .always_tail and cg.target.cpu.has(.wasm, .tail_call);
+    if (is_return_call and cg.call_copy_args.contains(inst)) {
+        is_return_call = false;
+    }
     const first_param_sret = firstParamSRet(fn_info.cc, Type.fromInterned(fn_info.return_type), zcu, cg.target);
     if (is_return_call) {
         const caller_fn_info = zcu.typeToFunc(zcu.navValue(cg.owner_nav).typeOf(zcu)).?;
@@ -3372,6 +3404,7 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
         try cg.emitWValue(sret);
     }
 
+    const copy_arg_mask = cg.call_copy_args.get(inst) orelse 0;
     var tail_indirect_idx: usize = 0;
     for (args, 0..) |arg, arg_i| {
         if (fn_info.is_var_args and arg_i >= fixed_arg_count) break;
@@ -3380,6 +3413,20 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
         if (!arg_ty.hasRuntimeBits(zcu)) continue;
 
         const arg_val = try cg.resolveInst(arg);
+        if (arg_i < 32 and (copy_arg_mask & (@as(u32, 1) << @intCast(arg_i))) != 0) {
+            const stack_copy = try cg.allocStack(arg_ty);
+            const arg_size = arg_ty.abiSize(zcu);
+            if (arg_size >= 16 and (cg.target.cpu.has(.wasm, .bulk_memory) or cg.target.cpu.has(.wasm, .bulk_memory_opt))) {
+                try cg.emitWValue(stack_copy);
+                try cg.emitWValue(arg_val);
+                try cg.emitWValue(cg.usizeImm(arg_size));
+                try cg.addExtended(.memory_copy);
+            } else {
+                try cg.store(stack_copy, arg_val, arg_ty, .{});
+            }
+            try cg.lowerArg(fn_info.cc, arg_ty, stack_copy);
+            continue;
+        }
         if (is_return_call and (fn_info.cc == .wasm_mvp or fn_info.cc == .wasm_multivalue)) {
             const is_ind = if (fn_info.cc == .wasm_mvp)
                 abi.classifyType(arg_ty, zcu, cg.target) == .indirect
@@ -3931,6 +3978,26 @@ fn airStore(cg: *CodeGen, inst: Air.Inst.Index, safety: bool) InnerError!void {
         const dst = try cg.offsetPointer(lhs, offset);
         try cg.memset(.u8, dst, cg.usizeImm(elem_ty.abiSize(zcu)), .{ .imm32 = 0xaa });
         return cg.finishAir(inst, .none, &.{ bin_op.lhs, bin_op.rhs });
+    }
+
+    if (bin_op.rhs.toIndex()) |rhs_idx| {
+        if (cg.deferred_union_inits.get(rhs_idx)) |info| {
+            const effective_align = elem_ty.abiAlignment(zcu).minStrict(ptr_ty.ptrAlignment(zcu));
+            if (info.field_ty.hasRuntimeBits(zcu) and !info.payload_is_undef) {
+                const payload = try cg.resolveInst(bin_op.rhs);
+                try cg.store(lhs, payload, info.field_ty, .{
+                    .offset = offset + info.payload_offset,
+                    .alignment = effective_align,
+                });
+            }
+            if (info.tag_size > 0) {
+                try cg.store(lhs, info.tag_int, info.tag_ty, .{
+                    .offset = offset + info.tag_offset,
+                    .alignment = effective_align,
+                });
+            }
+            return cg.finishAir(inst, .none, &.{ bin_op.lhs, bin_op.rhs });
+        }
     }
 
     const rhs = try cg.resolveInst(bin_op.rhs);
@@ -7833,7 +7900,7 @@ fn storeSimdImmd(cg: *CodeGen, value: [16]u8) !WValue {
 }
 
 fn emitUndefined(cg: *CodeGen, ty: Type) InnerError!WValue {
-    return cg.emitBytePatternForLeaf(ty, 0xaa);
+    return cg.emitBytePatternForLeaf(ty, if (cg.wantSafety()) 0xaa else 0);
 }
 
 fn emitBytePatternForLeaf(cg: *CodeGen, ty: Type, byte_val: u8) InnerError!WValue {
@@ -8130,7 +8197,7 @@ fn lowerBlock(cg: *CodeGen, inst: Air.Inst.Index, block_ty: Type, body: []const 
         return cg.finishAir(inst, .none, &.{});
     }
 
-    const promoted_block = if (block_ty.hasRuntimeBits(zcu)) cg.claimPromotedSlot(inst, block_ty) else null;
+    const promoted_block = if (block_ty.hasRuntimeBits(zcu)) try cg.claimPromotedSlot(inst, block_ty) else null;
     const block_result: WValue = if (promoted_block) |p|
         p
     else if (block_ty.hasRuntimeBits(zcu))
@@ -8234,12 +8301,20 @@ fn airCondBr(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
 
     if (cg.liveness.operandDies(inst, 0)) cg.processDeath(cond_br.condition);
 
+    const reclaim_stack = cg.canReclaimBranchStack();
+    const entry_stack_size = cg.stack_size;
+    var max_stack_size = entry_stack_size;
+
     {
         try cg.pushBranch();
         defer cg.popBranch();
         for (branch_liveness.else_deaths) |death| cg.processDeath(death.toRef());
         try cg.genBody(else_body);
         try cg.endBlock();
+    }
+    if (reclaim_stack) {
+        max_stack_size = @max(max_stack_size, cg.stack_size);
+        cg.stack_size = entry_stack_size;
     }
 
     // Outer block that matches the condition
@@ -8248,6 +8323,9 @@ fn airCondBr(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         defer cg.popBranch();
         for (branch_liveness.then_deaths) |death| cg.processDeath(death.toRef());
         try cg.genBody(then_body);
+    }
+    if (reclaim_stack) {
+        cg.stack_size = @max(max_stack_size, cg.stack_size);
     }
 
     return cg.finishAir(inst, .none, &.{});
@@ -8680,8 +8758,76 @@ fn airBr(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
             try cg.emitWValue(operand);
         },
         .promoted => {
-            const operand = try cg.resolveInst(br.operand);
-            try cg.store(block.value, operand, cg.typeOf(br.operand), .{});
+            const dst_slot = cg.promoted_slots.items[block.value.promoted.slot];
+            if (dst_slot.is_split_eu) {
+                const dst_fields = cg.promotedSlotFields(block.value.promoted.slot);
+                const dst_ptr_f = dst_fields[0];
+                const dst_err_f = dst_fields[1];
+                const zcu = cg.pt.zcu;
+                const ip = &zcu.intern_pool;
+                if (br.operand.toInterned()) |ip_idx| {
+                    const val = Value.fromInterned(ip_idx);
+                    if (!val.isUndef(zcu)) {
+                        const eu_key = ip.indexToKey(ip_idx).error_union;
+                        switch (eu_key.val) {
+                            .err_name => |err_name| {
+                                if (dst_ptr_f.is_read) {
+                                    try cg.emitWValue(cg.usizeImm(0));
+                                    try cg.addLocal(.local_set, dst_ptr_f.local);
+                                }
+                                if (dst_err_f.is_read) {
+                                    const err_int = try cg.pt.getErrorValue(err_name);
+                                    try cg.addImm32(err_int);
+                                    try cg.addLocal(.local_set, dst_err_f.local);
+                                }
+                            },
+                            .payload => {
+                                if (dst_ptr_f.is_read) {
+                                    const operand = try cg.resolveInst(br.operand);
+                                    const pl_ty = cg.typeOf(br.operand).errorUnionPayload(zcu);
+                                    const pl_ptr = try cg.offsetPointer(operand, errUnionPayloadOffset(pl_ty, zcu));
+                                    try cg.emitWValue(pl_ptr);
+                                    try cg.addLocal(.local_set, dst_ptr_f.local);
+                                }
+                                if (dst_err_f.is_read) {
+                                    try cg.addImm32(0);
+                                    try cg.addLocal(.local_set, dst_err_f.local);
+                                }
+                            },
+                        }
+                    }
+                } else {
+                    const operand = try cg.resolveInst(br.operand);
+                    if (operand == .promoted and cg.promoted_slots.items[operand.promoted.slot].is_split_eu) {
+                        const src_fields = cg.promotedSlotFields(operand.promoted.slot);
+                        if (dst_ptr_f.is_read) {
+                            try cg.addLocal(.local_get, src_fields[0].local);
+                            try cg.addLocal(.local_set, dst_ptr_f.local);
+                        }
+                        if (dst_err_f.is_read) {
+                            try cg.addLocal(.local_get, src_fields[1].local);
+                            try cg.addLocal(.local_set, dst_err_f.local);
+                        }
+                    } else {
+                        const pl_ty = cg.typeOf(br.operand).errorUnionPayload(zcu);
+                        if (dst_ptr_f.is_read) {
+                            const pl_ptr = try cg.offsetPointer(operand, errUnionPayloadOffset(pl_ty, zcu));
+                            try cg.emitWValue(pl_ptr);
+                            try cg.addLocal(.local_set, dst_ptr_f.local);
+                        }
+                        if (dst_err_f.is_read) {
+                            _ = try cg.load(operand, .anyerror, .{
+                                .offset = errUnionErrorOffset(pl_ty, zcu),
+                                .alignment = Type.anyerror.abiAlignment(zcu),
+                            });
+                            try cg.addLocal(.local_set, dst_err_f.local);
+                        }
+                    }
+                }
+            } else {
+                const operand = try cg.resolveInst(br.operand);
+                try cg.store(block.value, operand, cg.typeOf(br.operand), .{});
+            }
         },
         else => unreachable,
     }
@@ -9180,31 +9326,40 @@ fn airSwitchBr(cg: *CodeGen, inst: Air.Inst.Index, is_dispatch_loop: bool) Inner
     if (operand_dies) cg.processDeath(switch_br.operand);
     owned_target.free(cg);
 
+    const reclaim_stack = cg.canReclaimBranchStack();
+    const entry_stack_size = cg.stack_size;
+    var max_stack_size = entry_stack_size;
+
     var cases_it = switch_br.iterateCases();
     while (cases_it.next()) |case| {
         try cg.endBlock();
 
+        if (reclaim_stack) cg.stack_size = entry_stack_size;
         {
             try cg.pushBranch();
             defer cg.popBranch();
             for (branch_liveness.deaths[case.idx]) |death| cg.processDeath(death.toRef());
             try cg.genBody(case.body);
         }
+        if (reclaim_stack) max_stack_size = @max(max_stack_size, cg.stack_size);
     }
 
     if (!elide_unreachable_else) {
         try cg.endBlock();
         if (has_else_body) {
+            if (reclaim_stack) cg.stack_size = entry_stack_size;
             {
                 try cg.pushBranch();
                 defer cg.popBranch();
                 for (branch_liveness.deaths[branch_liveness.deaths.len - 1]) |death| cg.processDeath(death.toRef());
                 try cg.genBody(else_body);
             }
+            if (reclaim_stack) max_stack_size = @max(max_stack_size, cg.stack_size);
         } else {
             try cg.addTag(.@"unreachable");
         }
     }
+    if (reclaim_stack) cg.stack_size = max_stack_size;
 
     if (is_dispatch_loop) {
         try cg.endBlock(); // dispatch loop end
@@ -9247,7 +9402,10 @@ fn airIsErr(cg: *CodeGen, inst: Air.Inst.Index, opcode: std.wasm.Opcode, op_kind
             }
         }
 
-        if (op_kind == .ptr or pl_ty.hasRuntimeBits(zcu)) {
+        if (op_kind == .value and operand == .promoted and cg.promoted_slots.items[operand.promoted.slot].is_split_eu) {
+            const err_field = cg.promotedSlotFields(operand.promoted.slot)[1];
+            try cg.addLocal(.local_get, err_field.local);
+        } else if (op_kind == .ptr or pl_ty.hasRuntimeBits(zcu)) {
             _ = try cg.load(operand, .anyerror, .{
                 .offset = errUnionErrorOffset(pl_ty, zcu),
                 .alignment = Type.anyerror.abiAlignment(zcu),
@@ -9284,6 +9442,12 @@ fn airUnwrapErrUnionPayload(cg: *CodeGen, inst: Air.Inst.Index, op_is_ptr: bool)
             }
         }
 
+        if (!op_is_ptr and operand == .promoted and cg.promoted_slots.items[operand.promoted.slot].is_split_eu) {
+            const ptr_field = cg.promotedSlotFields(operand.promoted.slot)[0];
+            try cg.addLocal(.local_get, ptr_field.local);
+            break :result .stack;
+        }
+
         const pl_offset = errUnionPayloadOffset(payload_ty, zcu);
         if (op_is_ptr or isByRef(payload_ty, zcu, cg.target)) {
             break :result try cg.offsetPointer(operand, pl_offset);
@@ -9312,6 +9476,12 @@ fn airUnwrapErrUnionError(cg: *CodeGen, inst: Air.Inst.Index, op_is_ptr: bool) I
             break :result .{ .imm32 = 0 };
         }
 
+        if (!op_is_ptr and operand == .promoted and cg.promoted_slots.items[operand.promoted.slot].is_split_eu) {
+            const err_field = cg.promotedSlotFields(operand.promoted.slot)[1];
+            try cg.addLocal(.local_get, err_field.local);
+            break :result .stack;
+        }
+
         const err_offset: u32 = @intCast(errUnionErrorOffset(payload_ty, zcu));
         if (op_is_ptr or isByRef(eu_ty, zcu, cg.target)) {
             break :result try cg.load(operand, .anyerror, .{ .offset = err_offset });
@@ -9336,11 +9506,51 @@ fn airWrapErrUnionPayload(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
             break :result operand;
         }
 
+        const pl_offset = errUnionPayloadOffset(pl_ty, zcu);
+        const err_val_offset = errUnionErrorOffset(pl_ty, zcu);
+        if (try cg.claimPromotedSlot(inst, err_ty)) |promoted| {
+            if (cg.promoted_slots.items[promoted.promoted.slot].is_split_eu) {
+                const fields = cg.promotedSlotFields(promoted.promoted.slot);
+                if (fields[0].is_read) {
+                    try cg.emitWValue(operand);
+                    try cg.addLocal(.local_set, fields[0].local);
+                }
+                if (fields[1].is_read) {
+                    try cg.addImm32(0);
+                    try cg.addLocal(.local_set, fields[1].local);
+                }
+                break :result promoted;
+            }
+            try cg.store(promoted, operand, pl_ty, .{ .offset = pl_offset });
+            try cg.store(promoted, .{ .imm32 = 0 }, .anyerror, .{
+                .offset = err_val_offset,
+                .alignment = .@"2",
+            });
+            break :result promoted;
+        }
+        if (!cg.promoted_insts.contains(inst) and
+            isByRef(pl_ty, zcu, cg.target) and
+            operand == .stack_offset and
+            pl_offset == 0 and
+            cg.liveness.operandDies(inst, 0) and
+            cg.isOwnedRvalueStackSlot(ty_op.operand) and
+            operand.stack_offset.value + pl_ty.abiSize(zcu) == cg.stack_size and
+            err_ty.abiAlignment(zcu).check(operand.stack_offset.value))
+        {
+            const total_size: u32 = @intCast(err_ty.abiSize(zcu));
+            cg.stack_alignment = cg.stack_alignment.max(err_ty.abiAlignment(zcu));
+            cg.stack_size = @intCast(operand.stack_offset.value + total_size);
+            try cg.store(operand, .{ .imm32 = 0 }, .anyerror, .{
+                .offset = err_val_offset,
+                .alignment = .@"2",
+            });
+            break :result operand;
+        }
+
         const err_union = try cg.allocStack(err_ty);
-        try cg.store(err_union, operand, pl_ty, .{ .offset = errUnionPayloadOffset(pl_ty, zcu) });
+        try cg.store(err_union, operand, pl_ty, .{ .offset = pl_offset });
 
         // ensure we also write '0' to the error part, so any present stack value gets overwritten by it.
-        const err_val_offset = errUnionErrorOffset(pl_ty, zcu);
         try cg.store(err_union, .{ .imm32 = 0 }, .anyerror, .{
             .offset = err_val_offset,
             .alignment = .@"2",
@@ -9364,14 +9574,35 @@ fn airWrapErrUnionErr(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         }
 
         const err_union = try cg.allocStack(err_ty);
+        if (err_union == .promoted and cg.promoted_slots.items[err_union.promoted.slot].is_split_eu) {
+            const fields = cg.promotedSlotFields(err_union.promoted.slot);
+            if (fields[0].is_read) {
+                try cg.emitWValue(cg.usizeImm(0));
+                try cg.addLocal(.local_set, fields[0].local);
+            }
+            if (fields[1].is_read) {
+                try cg.emitWValue(operand);
+                try cg.addLocal(.local_set, fields[1].local);
+            }
+            break :result err_union;
+        }
         // store error value
-        try cg.store(err_union, operand, .anyerror, .{ .offset = errUnionErrorOffset(pl_ty, zcu) });
+        const err_off = errUnionErrorOffset(pl_ty, zcu);
+        try cg.store(err_union, operand, .anyerror, .{ .offset = err_off });
 
         if (cg.wantSafety()) {
             // write 'undefined' to the payload
             const payload_ptr = try cg.offsetPointer(err_union, errUnionPayloadOffset(pl_ty, zcu));
             const len = @as(u32, @intCast(err_ty.errorUnionPayload(zcu).abiSize(zcu)));
             try cg.memset(Type.u8, payload_ptr, cg.usizeImm(len), .{ .imm32 = 0xaa });
+        } else if (err_union == .promoted) {
+            // Define read payload locals on the cold error path so reused locals do not
+            // appear live-in to enclosing loops in Optimizer/Cranelift backward liveness.
+            for (cg.promotedSlotFields(err_union.promoted.slot)) |f| {
+                if (!f.is_read or f.offset == err_off) continue;
+                try cg.emitWValue(try cg.emitBytePatternForLeaf(f.ty, 0));
+                try cg.addLocal(.local_set, f.local);
+            }
         }
 
         break :result err_union;
@@ -11579,6 +11810,27 @@ fn airUnionInit(cg: *CodeGen, inst: Air.Inst.Index) InnerError!void {
         }
 
         if (isByRef(union_ty, zcu, cg.target)) {
+            if (cg.deferred_union_inits.getPtr(inst)) |info| {
+                const tag_first = layout.tag_align.compare(.gte, layout.payload_align);
+                const payload_is_undef = if (extra.init.toInterned()) |i| Value.fromInterned(i).isUndef(zcu) else false;
+                info.* = .{
+                    .field_ty = field_ty,
+                    .tag_ty = .fromInterned(union_obj.enum_tag_type),
+                    .tag_int = tag_int,
+                    .payload_offset = if (tag_first) layout.tag_size else 0,
+                    .tag_offset = if (tag_first) 0 else layout.payload_size,
+                    .tag_size = layout.tag_size,
+                    .payload_is_undef = payload_is_undef,
+                };
+                if (!field_ty.hasRuntimeBits(zcu) or payload_is_undef) {
+                    break :result .none;
+                }
+                const payload = try cg.resolveInst(extra.init);
+                if (payload == .stack) {
+                    break :result try payload.toLocal(cg, field_ty);
+                }
+                break :result payload;
+            }
             if (layout.tag_align.compare(.gte, layout.payload_align)) {
                 const result_ptr = try cg.allocStack(union_ty);
                 const payload = try cg.resolveInst(extra.init);
@@ -11946,6 +12198,8 @@ fn lowerTry(
     const pl_ty = err_union_ty.errorUnionPayload(zcu);
     const pl_has_bits = pl_ty.hasRuntimeBits(zcu);
 
+    const is_split_eu = !operand_is_ptr and err_union == .promoted and cg.promoted_slots.items[err_union.promoted.slot].is_split_eu;
+
     if (!err_union_ty.errorUnionSet(zcu).errorSetIsEmpty(zcu) and
         (cg.wantSafety() or !isBodyTriviallyUnreachable(cg.air, body)))
     {
@@ -11953,7 +12207,10 @@ fn lowerTry(
         try cg.startBlock(.block, .empty);
 
         // check if the error tag is set for the error union.
-        if (pl_has_bits or operand_is_ptr) {
+        if (is_split_eu) {
+            const err_field = cg.promotedSlotFields(err_union.promoted.slot)[1];
+            try cg.addLocal(.local_get, err_field.local);
+        } else if (pl_has_bits or operand_is_ptr) {
             const err_offset = errUnionErrorOffset(pl_ty, zcu);
             _ = try cg.load(err_union, .anyerror, .{
                 .offset = err_offset,
@@ -11978,6 +12235,12 @@ fn lowerTry(
     // if we reach here it means error was not set, and we want the payload
     if (!pl_has_bits and !operand_is_ptr) {
         return .none;
+    }
+
+    if (is_split_eu) {
+        const ptr_field = cg.promotedSlotFields(err_union.promoted.slot)[0];
+        try cg.addLocal(.local_get, ptr_field.local);
+        return .stack;
     }
 
     const pl_offset = errUnionPayloadOffset(pl_ty, zcu);
@@ -12919,6 +13182,7 @@ const SroaAnalysis = struct {
         has_whole_mem_store: bool = false,
         escaped: bool = false,
         demoted: bool = false,
+        is_split_eu: bool = false,
     };
 
     const EscapeEdge = struct {
@@ -13043,6 +13307,46 @@ const SroaAnalysis = struct {
         return true;
     }
 
+    fn tryAddSplitEuRoot(self: *SroaAnalysis, inst: Air.Inst.Index, ty: Type) !bool {
+        const zcu = self.cg.pt.zcu;
+        if (!ty.hasRuntimeBits(zcu)) return false;
+        if (ty.zigTypeTag(zcu) != .error_union) return false;
+        if (ty.errorUnionSet(zcu).errorSetIsEmpty(zcu)) return false;
+        const pl_ty = ty.errorUnionPayload(zcu);
+        if (!pl_ty.hasRuntimeBits(zcu) or !isByRef(pl_ty, zcu, self.cg.target)) return false;
+
+        const ptr_bytes = self.cg.ptrSize();
+        const root_id: u32 = @intCast(self.roots.items.len);
+        const fields_start: u32 = @intCast(self.all_fields.items.len);
+
+        try self.all_fields.append(self.cg.gpa, .{
+            .offset = 0,
+            .size = ptr_bytes,
+            .ty = .usize,
+            .local = 0,
+        });
+        try self.all_fields.append(self.cg.gpa, .{
+            .offset = ptr_bytes,
+            .size = 2,
+            .ty = .anyerror,
+            .local = 0,
+        });
+        try self.roots.append(self.cg.gpa, .{
+            .inst = inst,
+            .ty = ty,
+            .size = @intCast(ty.abiSize(zcu)),
+            .fields_start = fields_start,
+            .fields_len = 2,
+            .is_split_eu = true,
+        });
+        try self.inst_refs.put(self.cg.gpa, inst, .{
+            .root_id = root_id,
+            .offset = 0,
+            .kind = .byref_val,
+        });
+        return true;
+    }
+
     fn getRef(self: *const SroaAnalysis, op: Air.Inst.Ref) ?RefInfo {
         const idx = op.toIndex() orelse return null;
         return self.inst_refs.get(idx);
@@ -13055,6 +13359,7 @@ const SroaAnalysis = struct {
     }
 
     fn checkScalarAccess(self: *const SroaAnalysis, root_id: u32, offset: u32, access_ty: Type) bool {
+        if (self.roots.items[root_id].is_split_eu) return false;
         const zcu = self.cg.pt.zcu;
         if (!access_ty.hasRuntimeBits(zcu)) return true;
         const fields = self.rootFields(root_id);
@@ -13080,6 +13385,7 @@ const SroaAnalysis = struct {
     }
 
     fn checkSubAggregateAccess(self: *SroaAnalysis, root_id: u32, offset: u32, sub_ty: Type) !bool {
+        if (self.roots.items[root_id].is_split_eu) return false;
         const zcu = self.cg.pt.zcu;
         if (!sub_ty.hasRuntimeBits(zcu)) return true;
         const sub_size: u32 = @intCast(sub_ty.abiSize(zcu));
@@ -13519,7 +13825,9 @@ const SroaAnalysis = struct {
             .block => {
                 const block = self.cg.air.unwrapBlock(inst);
                 if (!block.ty.isNoReturn(zcu) and isByRef(block.ty, zcu, self.cg.target)) {
-                    _ = try self.tryAddCandidateRoot(inst, block.ty, .byref_val);
+                    if (!(try self.tryAddCandidateRoot(inst, block.ty, .byref_val))) {
+                        _ = try self.tryAddSplitEuRoot(inst, block.ty);
+                    }
                 }
                 try self.scanBody(block.body);
             },
@@ -13527,7 +13835,9 @@ const SroaAnalysis = struct {
             .dbg_inline_block => {
                 const block = self.cg.air.unwrapDbgBlock(inst);
                 if (!block.ty.isNoReturn(zcu) and isByRef(block.ty, zcu, self.cg.target)) {
-                    _ = try self.tryAddCandidateRoot(inst, block.ty, .byref_val);
+                    if (!(try self.tryAddCandidateRoot(inst, block.ty, .byref_val))) {
+                        _ = try self.tryAddSplitEuRoot(inst, block.ty);
+                    }
                 }
                 try self.scanBody(block.body);
             },
@@ -14119,6 +14429,14 @@ const SroaAnalysis = struct {
             .is_err, .is_non_err => {
                 const op = data.un_op;
                 if (self.getRef(op)) |ref| {
+                    if (self.roots.items[ref.root_id].is_split_eu) {
+                        if (ref.kind == .byref_val and ref.offset == 0) {
+                            self.rootFieldsMut(ref.root_id)[1].is_read = true;
+                            return;
+                        }
+                        self.markEscaped(op);
+                        return;
+                    }
                     const eu_ty = self.cg.typeOf(op);
                     const pl_ty = eu_ty.errorUnionPayload(zcu);
                     const err_off = ref.offset + @as(u32, @intCast(errUnionErrorOffset(pl_ty, zcu)));
@@ -14149,6 +14467,14 @@ const SroaAnalysis = struct {
             .unwrap_errunion_err => {
                 const op = data.ty_op.operand;
                 if (self.getRef(op)) |ref| {
+                    if (self.roots.items[ref.root_id].is_split_eu) {
+                        if (ref.kind == .byref_val and ref.offset == 0) {
+                            self.rootFieldsMut(ref.root_id)[1].is_read = true;
+                            return;
+                        }
+                        self.markEscaped(op);
+                        return;
+                    }
                     const eu_ty = self.cg.typeOf(op);
                     const pl_ty = eu_ty.errorUnionPayload(zcu);
                     const err_off = ref.offset + @as(u32, @intCast(errUnionErrorOffset(pl_ty, zcu)));
@@ -14183,6 +14509,14 @@ const SroaAnalysis = struct {
             .unwrap_errunion_payload => {
                 const op = data.ty_op.operand;
                 if (self.getRef(op)) |ref| {
+                    if (self.roots.items[ref.root_id].is_split_eu) {
+                        if (ref.kind == .byref_val and ref.offset == 0) {
+                            self.rootFieldsMut(ref.root_id)[0].is_read = true;
+                            return;
+                        }
+                        self.markEscaped(op);
+                        return;
+                    }
                     const eu_ty = self.cg.typeOf(op);
                     const pl_ty = eu_ty.errorUnionPayload(zcu);
                     const pl_off = ref.offset + @as(u32, @intCast(errUnionPayloadOffset(pl_ty, zcu)));
@@ -14266,6 +14600,12 @@ const SroaAnalysis = struct {
                     }
                 }
                 const added = try self.tryAddCandidateRoot(inst, err_ty, .byref_val);
+                if (!added) {
+                    if (try self.tryAddSplitEuRoot(inst, err_ty)) {
+                        self.markEscaped(op);
+                        return;
+                    }
+                }
                 if (valid_src_ref) |src_ref| {
                     const pl_size: u32 = @intCast(pl_ty.abiSize(zcu));
                     const dst_pl_off: u32 = @intCast(errUnionPayloadOffset(pl_ty, zcu));
@@ -14290,7 +14630,9 @@ const SroaAnalysis = struct {
                 const err_ty = data.ty_op.ty;
                 const pl_ty = err_ty.errorUnionPayload(zcu);
                 if (pl_ty.hasRuntimeBits(zcu)) {
-                    _ = try self.tryAddCandidateRoot(inst, err_ty, .byref_val);
+                    if (!(try self.tryAddCandidateRoot(inst, err_ty, .byref_val))) {
+                        _ = try self.tryAddSplitEuRoot(inst, err_ty);
+                    }
                 }
             },
 
@@ -14298,6 +14640,17 @@ const SroaAnalysis = struct {
                 const unwrapped = self.cg.air.unwrapTry(inst);
                 const op = unwrapped.error_union;
                 if (self.getRef(op)) |ref| {
+                    if (self.roots.items[ref.root_id].is_split_eu) {
+                        if (ref.kind == .byref_val and ref.offset == 0) {
+                            const fields = self.rootFieldsMut(ref.root_id);
+                            fields[0].is_read = true;
+                            fields[1].is_read = true;
+                        } else {
+                            self.markEscaped(op);
+                        }
+                        try self.scanBody(unwrapped.else_body);
+                        return;
+                    }
                     const eu_ty = self.cg.typeOf(op);
                     const pl_ty = eu_ty.errorUnionPayload(zcu);
                     const err_off = ref.offset + @as(u32, @intCast(errUnionErrorOffset(pl_ty, zcu)));
@@ -14632,11 +14985,22 @@ const SroaAnalysis = struct {
                 }
             },
 
-            .bit_cast => {
+            .bit_cast, .error_cast => {
                 const op = data.ty_op.operand;
                 const operand_ty = self.cg.typeOf(op);
                 const dest_ty = self.cg.typeOfIndex(inst);
                 if (self.getRef(op)) |ref| {
+                    if (tag == .error_cast and self.roots.items[ref.root_id].is_split_eu) {
+                        if (ref.kind == .byref_val and ref.offset == 0 and
+                            operand_ty.zigTypeTag(zcu) == .error_union and dest_ty.zigTypeTag(zcu) == .error_union and
+                            operand_ty.errorUnionPayload(zcu).toIntern() == dest_ty.errorUnionPayload(zcu).toIntern())
+                        {
+                            try self.inst_refs.put(self.cg.gpa, inst, ref);
+                            return;
+                        }
+                        self.markEscaped(op);
+                        return;
+                    }
                     if (ref.kind == .byref_val and isByRef(operand_ty, zcu, self.cg.target) and
                         isByRef(dest_ty, zcu, self.cg.target) and
                         (try self.checkSubAggregateAccess(ref.root_id, ref.offset, dest_ty)))
@@ -14650,10 +15014,47 @@ const SroaAnalysis = struct {
 
             .br => {
                 const br = data.br;
+                if (self.inst_refs.get(br.block_inst)) |block_ref| {
+                    if (self.roots.items[block_ref.root_id].is_split_eu) {
+                        const block_ty = self.cg.typeOfIndex(br.block_inst);
+                        if (self.getRef(br.operand)) |op_ref| {
+                            if (self.roots.items[op_ref.root_id].is_split_eu and
+                                op_ref.kind == .byref_val and op_ref.offset == 0 and
+                                self.cg.typeOf(br.operand).errorUnionPayload(zcu).toIntern() == block_ty.errorUnionPayload(zcu).toIntern())
+                            {
+                                try self.escape_edges.append(self.cg.gpa, .{
+                                    .from_root = block_ref.root_id,
+                                    .to_root = op_ref.root_id,
+                                });
+                                try self.escape_edges.append(self.cg.gpa, .{
+                                    .from_root = op_ref.root_id,
+                                    .to_root = block_ref.root_id,
+                                });
+                                try self.copy_edges.append(self.cg.gpa, .{
+                                    .dst_root = block_ref.root_id,
+                                    .dst_offset = 0,
+                                    .src_root = op_ref.root_id,
+                                    .src_offset = 0,
+                                    .size = self.cg.ptrSize() + 2,
+                                });
+                                return;
+                            }
+                            self.roots.items[block_ref.root_id].escaped = true;
+                            self.markEscaped(br.operand);
+                            return;
+                        }
+                        if (br.operand.toInterned() != null) {
+                            return;
+                        }
+                        self.roots.items[block_ref.root_id].escaped = true;
+                        return;
+                    }
+                }
                 if (self.getRef(br.operand)) |op_ref| {
                     const block_ty = self.cg.typeOfIndex(br.block_inst);
                     if (self.inst_refs.get(br.block_inst)) |block_ref| {
-                        if (block_ref.kind == .byref_val and op_ref.kind == .byref_val and
+                        if (!self.roots.items[op_ref.root_id].is_split_eu and
+                            block_ref.kind == .byref_val and op_ref.kind == .byref_val and
                             (try self.checkSubAggregateAccess(op_ref.root_id, op_ref.offset, block_ty)))
                         {
                             try self.escape_edges.append(self.cg.gpa, .{
@@ -15875,12 +16276,14 @@ fn scanBlockForLoadElisions(
         switch (tags[@backingInt(inst)]) {
             .block => {
                 const sub_cont: BlockCont = .{ .block_inst = inst, .tail = body[i + 1 ..], .parent = cont };
-                const next_cont: ?*const BlockCont = if (cg.promoted_insts.contains(inst)) null else &sub_cont;
+                const is_value_promoted = if (cg.promoted_insts.get(inst)) |s| !cg.promoted_slots.items[s].is_split_eu else false;
+                const next_cont: ?*const BlockCont = if (is_value_promoted) null else &sub_cont;
                 try scanBlockForLoadElisions(cg, analysis, use_counts, cg.air.unwrapBlock(inst).body, next_cont);
             },
             .dbg_inline_block => {
                 const sub_cont: BlockCont = .{ .block_inst = inst, .tail = body[i + 1 ..], .parent = cont };
-                const next_cont: ?*const BlockCont = if (cg.promoted_insts.contains(inst)) null else &sub_cont;
+                const is_value_promoted = if (cg.promoted_insts.get(inst)) |s| !cg.promoted_slots.items[s].is_split_eu else false;
+                const next_cont: ?*const BlockCont = if (is_value_promoted) null else &sub_cont;
                 try scanBlockForLoadElisions(cg, analysis, use_counts, cg.air.unwrapDbgBlock(inst).body, next_cont);
             },
             .loop => try scanBlockForLoadElisions(cg, analysis, use_counts, cg.air.unwrapBlock(inst).body, null),
@@ -15982,11 +16385,19 @@ fn scanBlockForLoadElisions(
                 var seen_uses: u32 = 0;
                 var readonly_ok = true;
 
+                const PendingCallCopy = struct {
+                    call_inst: Air.Inst.Index,
+                    arg_i: u5,
+                };
+                var pending_call_copies: std.ArrayList(PendingCallCopy) = .empty;
+                defer pending_call_copies.deinit(cg.gpa);
+
                 const ExtractChecker = struct {
                     cg: *CodeGen,
                     analysis: *const SroaAnalysis,
                     use_counts: []const u32,
                     derived_byref: *std.AutoHashMapUnmanaged(Air.Inst.Index, void),
+                    pending_call_copies: *std.ArrayList(PendingCallCopy),
                     needed_uses: *u32,
                     seen_uses: *u32,
                     readonly_ok: *bool,
@@ -15996,6 +16407,14 @@ fn scanBlockForLoadElisions(
                     elem_ty: Type,
                     total_uses: u32,
                     cont: ?*const BlockCont,
+
+                    fn isPromotedSplitEu(self: *const @This(), ref: Air.Inst.Ref) bool {
+                        if (self.analysis.getRef(ref)) |r| {
+                            const root = self.analysis.roots.items[r.root_id];
+                            return root.is_split_eu and !root.escaped;
+                        }
+                        return false;
+                    }
 
                     fn checkInst(self: *@This(), later: Air.Inst.Index, saw_write: *bool) InnerError!void {
                         if (!self.readonly_ok.* or self.seen_uses.* == self.needed_uses.*) return;
@@ -16068,14 +16487,14 @@ fn scanBlockForLoadElisions(
                                         dst_ty.zigTypeTag(zcu_inner) == .pointer and
                                         !src_ty.isSlice(zcu_inner) and !dst_ty.isSlice(zcu_inner);
                                 },
-                                .bit_cast => blk: {
+                                .bit_cast, .error_cast => blk: {
                                     const src_ty = self.cg.typeOf(op);
                                     const dst_ty = self.cg.typeOfIndex(later);
                                     break :blk later_data.ty_op.operand == op and
                                         isByRef(src_ty, zcu_inner, self.cg.target) and
                                         isByRef(dst_ty, zcu_inner, self.cg.target) and
                                         dst_ty.abiSize(zcu_inner) == src_ty.abiSize(zcu_inner) and
-                                        !self.cg.bitcastNeedsWrapping(dst_ty, src_ty);
+                                        (later_tag == .error_cast or !self.cg.bitcastNeedsWrapping(dst_ty, src_ty));
                                 },
                                 .load => later_data.ty_op.operand == op and !self.cg.typeOf(op).isVolatilePtr(zcu_inner),
                                 .ptr_elem_val => later_data.bin_op.lhs == op and !self.cg.typeOf(op).isVolatilePtr(zcu_inner) and !self.cg.typeOf(op).isSlice(zcu_inner),
@@ -16093,6 +16512,11 @@ fn scanBlockForLoadElisions(
                                         src_opt_ty.abiSize(zcu_inner) == dst_opt_ty.abiSize(zcu_inner) and
                                         src_opt_ty.abiAlignment(zcu_inner).compare(.gte, dst_opt_ty.abiAlignment(zcu_inner));
                                 },
+                                .wrap_errunion_payload => later_data.ty_op.operand == op and self.isPromotedSplitEu(later.toRef()),
+                                .@"try", .try_cold => blk: {
+                                    const unwrapped = self.cg.air.unwrapTry(later);
+                                    break :blk unwrapped.error_union == op and self.isPromotedSplitEu(op);
+                                },
                                 .union_init => blk: {
                                     const extra = self.cg.air.extraData(Air.UnionInit, later_data.ty_pl.payload).data;
                                     break :blk extra.init == op;
@@ -16100,7 +16524,9 @@ fn scanBlockForLoadElisions(
                                 .br => blk: {
                                     const br = later_data.br;
                                     if (br.operand != op) break :blk false;
-                                    if (self.cg.promoted_insts.contains(br.block_inst)) break :blk true;
+                                    if (self.cg.promoted_insts.get(br.block_inst)) |s| {
+                                        if (!self.cg.promoted_slots.items[s].is_split_eu) break :blk true;
+                                    }
                                     var c = self.cont;
                                     while (c) |cur| : (c = cur.parent) {
                                         if (cur.block_inst == br.block_inst) break :blk true;
@@ -16132,7 +16558,6 @@ fn scanBlockForLoadElisions(
                                         (lhs_alloc == null or src_alloc == null or lhs_alloc.? != src_alloc.?);
                                 },
                                 .call, .call_always_tail, .call_never_tail, .call_never_inline => blk: {
-                                    if (self.seen_uses.* + 1 != self.needed_uses.* or self.tag != .load) break :blk false;
                                     const call = self.cg.air.unwrapCall(later);
                                     if (call.callee == op) break :blk false;
                                     const callee_ty = self.cg.typeOf(call.callee);
@@ -16143,11 +16568,27 @@ fn scanBlockForLoadElisions(
                                     };
                                     const fn_info = zcu_inner.typeToFunc(fn_ty) orelse break :blk false;
                                     if (fn_info.cc != .auto) break :blk false;
-                                    const src_alloc = baseAllocInst(self.cg, self.ptr_op);
                                     const op_ty = self.cg.typeOf(op);
                                     const is_scalar_param = classifyAutoParam(op_ty, zcu_inner, self.cg.target) == .scalars;
-                                    if (!is_scalar_param) {
-                                        const sa = src_alloc orelse break :blk false;
+                                    var match_count: u32 = 0;
+                                    var matched_arg_i: usize = 0;
+                                    for (call.args, 0..) |arg, arg_i| {
+                                        if (arg == op) {
+                                            if (fn_info.is_var_args and arg_i >= fn_info.param_types.len) {
+                                                match_count = 0;
+                                                break;
+                                            }
+                                            match_count += 1;
+                                            matched_arg_i = arg_i;
+                                        }
+                                    }
+                                    if (match_count != 1) break :blk false;
+                                    if (is_scalar_param) {
+                                        break :blk self.seen_uses.* + 1 == self.needed_uses.* and self.tag == .load;
+                                    }
+                                    const src_alloc = if (self.tag == .load) baseAllocInst(self.cg, self.ptr_op) else null;
+                                    const direct_safe = if (src_alloc) |sa| safe_blk: {
+                                        if (self.seen_uses.* + 1 != self.needed_uses.*) break :safe_blk false;
                                         const is_unescaped_sroa = if (self.analysis.getRef(self.ptr_op)) |root_ref|
                                             root_ref.kind == .ptr and !self.analysis.roots.items[root_ref.root_id].escaped
                                         else
@@ -16156,27 +16597,23 @@ fn scanBlockForLoadElisions(
                                             self.cg.hasFreshRvalueAliasRoot(sa)
                                         else
                                             is_unescaped_sroa;
-                                        if (!is_safe_root) break :blk false;
-                                        if (baseAllocInst(self.cg, call.callee) == sa) break :blk false;
-                                    }
-                                    var match_count: u32 = 0;
-                                    for (call.args, 0..) |arg, arg_i| {
-                                        if (arg == op) {
-                                            if (fn_info.is_var_args and arg_i >= fn_info.param_types.len) {
-                                                match_count = 0;
-                                                break;
-                                            }
-                                            match_count += 1;
-                                        } else if (!is_scalar_param) {
-                                            if (src_alloc) |sa| {
-                                                if (baseAllocInst(self.cg, arg) == sa) {
-                                                    match_count = 0;
-                                                    break;
-                                                }
-                                            }
+                                        if (!is_safe_root or baseAllocInst(self.cg, call.callee) == sa) break :safe_blk false;
+                                        for (call.args) |arg| {
+                                            if (arg != op and baseAllocInst(self.cg, arg) == sa) break :safe_blk false;
                                         }
+                                        break :safe_blk true;
+                                    } else false;
+                                    if (direct_safe) break :blk true;
+                                    // Materialize a fresh stack copy of the by-ref argument at the call site
+                                    // (typically inside a cold slow-path branch), keeping the hot path zero-copy.
+                                    if (matched_arg_i < 32) {
+                                        try self.pending_call_copies.append(self.cg.gpa, .{
+                                            .call_inst = later,
+                                            .arg_i = @intCast(matched_arg_i),
+                                        });
+                                        break :blk true;
                                     }
-                                    break :blk match_count == 1;
+                                    break :blk false;
                                 },
                                 else => false,
                             };
@@ -16185,9 +16622,33 @@ fn scanBlockForLoadElisions(
                                 return;
                             }
                             self.seen_uses.* += 1;
+                            if (later_tag == .call or later_tag == .call_always_tail or
+                                later_tag == .call_never_tail or later_tag == .call_never_inline)
+                            {
+                                saw_write.* = true;
+                                return;
+                            }
+                            if (later_tag == .@"try" or later_tag == .try_cold) {
+                                const unwrapped = self.cg.air.unwrapTry(later);
+                                var else_write = saw_write.*;
+                                for (unwrapped.else_body) |sub_inst| {
+                                    try self.checkInst(sub_inst, &else_write);
+                                    if (!self.readonly_ok.*) return;
+                                }
+                                const later_ty = self.cg.typeOfIndex(later);
+                                if (later_ty.hasRuntimeBits(zcu_inner) and isByRef(later_ty, zcu_inner, self.cg.target)) {
+                                    try self.derived_byref.put(self.cg.gpa, later, {});
+                                    self.needed_uses.* += self.use_counts[@backingInt(later)];
+                                }
+                                return;
+                            }
                             if (later_tag == .br) {
                                 const br = later_data.br;
-                                if (!self.cg.promoted_insts.contains(br.block_inst)) {
+                                const is_value_promoted = if (self.cg.promoted_insts.get(br.block_inst)) |s|
+                                    !self.cg.promoted_slots.items[s].is_split_eu
+                                else
+                                    false;
+                                if (!is_value_promoted) {
                                     if ((try self.derived_byref.fetchPut(self.cg.gpa, br.block_inst, {})) == null) {
                                         self.needed_uses.* += self.use_counts[@backingInt(br.block_inst)];
                                     }
@@ -16226,7 +16687,9 @@ fn scanBlockForLoadElisions(
                                 .optional_payload,
                                 .unwrap_errunion_payload,
                                 .bit_cast,
+                                .error_cast,
                                 .wrap_optional,
+                                .wrap_errunion_payload,
                                 => true,
                                 .load,
                                 .ptr_elem_val,
@@ -16316,6 +16779,7 @@ fn scanBlockForLoadElisions(
                     .analysis = analysis,
                     .use_counts = use_counts,
                     .derived_byref = &derived_byref,
+                    .pending_call_copies = &pending_call_copies,
                     .needed_uses = &needed_uses,
                     .seen_uses = &seen_uses,
                     .readonly_ok = &readonly_ok,
@@ -16342,6 +16806,10 @@ fn scanBlockForLoadElisions(
                 }
                 if (readonly_ok and seen_uses == needed_uses) {
                     try cg.elided_readonly_loads.put(cg.gpa, inst, {});
+                    for (pending_call_copies.items) |pcc| {
+                        const gop = try cg.call_copy_args.getOrPutValue(cg.gpa, pcc.call_inst, 0);
+                        gop.value_ptr.* |= (@as(u32, 1) << pcc.arg_i);
+                    }
                 }
             },
             else => {},
@@ -16495,7 +16963,7 @@ const ReadOnlyAllocAliasAnalysis = struct {
                             var ok = false;
                             if (bin_op.rhs.toIndex()) |orig_rhs_idx| {
                                 var rhs_idx = orig_rhs_idx;
-                                while ((tags[@backingInt(rhs_idx)] == .bit_cast or tags[@backingInt(rhs_idx)] == .ptr_cast) and
+                                while ((tags[@backingInt(rhs_idx)] == .bit_cast or tags[@backingInt(rhs_idx)] == .ptr_cast or tags[@backingInt(rhs_idx)] == .error_cast) and
                                     self.use_counts[@backingInt(rhs_idx)] == 1)
                                 {
                                     const bc_op = datas[@backingInt(rhs_idx)].ty_op.operand;
@@ -16508,7 +16976,7 @@ const ReadOnlyAllocAliasAnalysis = struct {
                                         isByRef(bc_src_ty, zcu, self.cg.target) and
                                             isByRef(bc_dst_ty, zcu, self.cg.target) and
                                             bc_src_ty.abiSize(zcu) == bc_dst_ty.abiSize(zcu) and
-                                            !self.cg.bitcastNeedsWrapping(bc_dst_ty, bc_src_ty);
+                                            (tags[@backingInt(rhs_idx)] == .error_cast or !self.cg.bitcastNeedsWrapping(bc_dst_ty, bc_src_ty));
                                     if (!valid_noop) break;
                                     rhs_idx = bc_op.toIndex() orelse break;
                                 }
@@ -16574,14 +17042,12 @@ const ReadOnlyAllocAliasAnalysis = struct {
                                         cand.src_is_load = false;
                                         ok = true;
                                     } else if ((rhs_tag == .@"try" or rhs_tag == .try_cold) and
-                                        self.use_counts[@backingInt(rhs_idx)] == 1 and
                                         (alloc_escaped or rhs_escaped) and
                                         self.seen_insts.contains(rhs_idx) and
                                         alloc_ptr_ty.ptrAlignment(zcu).compare(.lte, rhs_ty.abiAlignment(zcu)))
                                     {
                                         const unwrapped_try = self.cg.air.unwrapTry(rhs_idx);
-                                        if (unwrapped_try.error_union.toIndex()) |eu_idx| {
-                                            const eu_tag = tags[@backingInt(eu_idx)];
+                                        if (unwrapped_try.error_union.toIndex()) |orig_eu_idx| {
                                             const CountOp = struct {
                                                 target: Air.Inst.Index,
                                                 count: u32 = 0,
@@ -16616,17 +17082,40 @@ const ReadOnlyAllocAliasAnalysis = struct {
                                                     }
                                                 }
                                             };
-                                            var else_uses: CountOp = .{ .target = eu_idx };
+                                            var else_uses: CountOp = .{ .target = orig_eu_idx };
                                             else_uses.scan(self.cg, unwrapped_try.else_body);
-                                            if (self.use_counts[@backingInt(eu_idx)] == 1 + else_uses.count and
-                                                (eu_tag == .call or eu_tag == .call_always_tail or
-                                                    eu_tag == .call_never_tail or eu_tag == .call_never_inline or
-                                                    eu_tag == .arg))
-                                            {
-                                                cand.init_store = inst;
-                                                cand.src_inst = rhs_idx;
-                                                cand.src_is_load = false;
-                                                ok = true;
+                                            if (self.use_counts[@backingInt(orig_eu_idx)] == 1 + else_uses.count) {
+                                                var eu_idx = orig_eu_idx;
+                                                var chain_ok = true;
+                                                while (tags[@backingInt(eu_idx)] == .error_cast) {
+                                                    const next_eu = datas[@backingInt(eu_idx)].ty_op.operand.toIndex() orelse {
+                                                        chain_ok = false;
+                                                        break;
+                                                    };
+                                                    if (self.use_counts[@backingInt(next_eu)] != 1) {
+                                                        chain_ok = false;
+                                                        break;
+                                                    }
+                                                    eu_idx = next_eu;
+                                                }
+                                                const eu_tag = tags[@backingInt(eu_idx)];
+                                                const eu_ty = self.cg.typeOfIndex(orig_eu_idx);
+                                                const pl_off = errUnionPayloadOffset(rhs_ty, zcu);
+                                                const eff_align = if (pl_off == 0)
+                                                    eu_ty.abiAlignment(zcu)
+                                                else
+                                                    eu_ty.abiAlignment(zcu).min(Alignment.fromByteUnits(@as(usize, 1) << @min(@ctz(pl_off), 16)));
+                                                if (chain_ok and
+                                                    alloc_ptr_ty.ptrAlignment(zcu).compare(.lte, eff_align) and
+                                                    (eu_tag == .call or eu_tag == .call_always_tail or
+                                                        eu_tag == .call_never_tail or eu_tag == .call_never_inline or
+                                                        eu_tag == .arg or eu_tag == .block or eu_tag == .dbg_inline_block))
+                                                {
+                                                    cand.init_store = inst;
+                                                    cand.src_inst = rhs_idx;
+                                                    cand.src_is_load = false;
+                                                    ok = true;
+                                                }
                                             }
                                         }
                                     } else if ((rhs_tag == .optional_payload or rhs_tag == .unwrap_errunion_payload or
@@ -16839,13 +17328,13 @@ const ReadOnlyAllocAliasAnalysis = struct {
                             => {
                                 read_ok = data.ty_op.operand == op;
                             },
-                            .bit_cast => {
+                            .bit_cast, .error_cast => {
                                 const src_ty = self.cg.typeOf(op);
                                 const dst_ty = self.cg.typeOfIndex(inst);
                                 if (data.ty_op.operand == op and isByRef(src_ty, zcu, self.cg.target) and
                                     isByRef(dst_ty, zcu, self.cg.target) and
                                     dst_ty.abiSize(zcu) == src_ty.abiSize(zcu) and
-                                    !self.cg.bitcastNeedsWrapping(dst_ty, src_ty))
+                                    (tag == .error_cast or !self.cg.bitcastNeedsWrapping(dst_ty, src_ty)))
                                 {
                                     derived_ok = true;
                                 }
@@ -16998,6 +17487,8 @@ fn analyzeSroa(cg: *CodeGen, main_body: []const Air.Inst.Index) InnerError!void 
     cg.readonly_alloc_aliases.clearRetainingCapacity();
     cg.elided_init_stores.clearRetainingCapacity();
     cg.elided_readonly_loads.clearRetainingCapacity();
+    cg.call_copy_args.clearRetainingCapacity();
+    cg.deferred_union_inits.clearRetainingCapacity();
     if (cg.hasSimd()) {
         var cmp_analysis: CmpVectorReduceAnalysis = .{ .cg = cg };
         defer cmp_analysis.deinit();
@@ -17163,8 +17654,15 @@ fn analyzeSroa(cg: *CodeGen, main_body: []const Air.Inst.Index) InnerError!void 
         const src_tag = cg.air.instructions.items(.tag)[@backingInt(src_inst)];
         switch (src_tag) {
             .@"try", .try_cold => {
-                if (analysis.getRef(cg.air.unwrapTry(src_inst).error_union)) |ref| {
-                    analysis.roots.items[ref.root_id].escaped = true;
+                var eu_ref = cg.air.unwrapTry(src_inst).error_union;
+                while (eu_ref.toIndex()) |eu_idx| {
+                    if (analysis.getRef(eu_ref)) |ref| {
+                        if (!analysis.roots.items[ref.root_id].is_split_eu) {
+                            analysis.roots.items[ref.root_id].escaped = true;
+                        }
+                    }
+                    if (cg.air.instructions.items(.tag)[@backingInt(eu_idx)] != .error_cast) break;
+                    eu_ref = cg.air.instructions.items(.data)[@backingInt(eu_idx)].ty_op.operand;
                 }
             },
             .optional_payload, .unwrap_errunion_payload => {
@@ -17260,12 +17758,11 @@ fn analyzeSroa(cg: *CodeGen, main_body: []const Air.Inst.Index) InnerError!void 
         const src_fields = analysis.rootFields(@intCast(root_id));
 
         for (src_fields) |f| {
-            const local_idx = if (f.is_read) (try cg.ensureAllocLocal(f.ty)).local else math.maxInt(u32);
             try cg.promoted_fields.append(cg.gpa, .{
                 .offset = f.offset,
                 .size = f.size,
                 .ty = f.ty,
-                .local = local_idx,
+                .local = math.maxInt(u32),
                 .is_read = f.is_read,
             });
         }
@@ -17275,11 +17772,80 @@ fn analyzeSroa(cg: *CodeGen, main_body: []const Air.Inst.Index) InnerError!void 
             .size = root.size,
             .fields_start = fields_start,
             .fields_len = root.fields_len,
+            .is_split_eu = root.is_split_eu,
         });
         try cg.promoted_insts.putNoClobber(cg.gpa, root.inst, slot_idx);
     }
 
     try scanBlockForLoadElisions(cg, &analysis, use_counts, main_body, null);
+
+    if (!cg.wantSafety()) {
+        try collectDeferredUnionInits(cg, &analysis, use_counts, main_body);
+    }
+}
+
+fn collectDeferredUnionInits(
+    cg: *CodeGen,
+    analysis: *const SroaAnalysis,
+    use_counts: []const u32,
+    body: []const Air.Inst.Index,
+) InnerError!void {
+    const zcu = cg.pt.zcu;
+    const ip = &zcu.intern_pool;
+    const tags = cg.air.instructions.items(.tag);
+    const datas = cg.air.instructions.items(.data);
+
+    for (body) |inst| {
+        const tag = tags[@backingInt(inst)];
+        switch (tag) {
+            .block => try collectDeferredUnionInits(cg, analysis, use_counts, cg.air.unwrapBlock(inst).body),
+            .dbg_inline_block => try collectDeferredUnionInits(cg, analysis, use_counts, cg.air.unwrapDbgBlock(inst).body),
+            .loop => try collectDeferredUnionInits(cg, analysis, use_counts, cg.air.unwrapBlock(inst).body),
+            .cond_br => {
+                const branch = cg.air.unwrapCondBr(inst);
+                try collectDeferredUnionInits(cg, analysis, use_counts, branch.then_body);
+                try collectDeferredUnionInits(cg, analysis, use_counts, branch.else_body);
+            },
+            .switch_br, .loop_switch_br => {
+                const sw = cg.air.unwrapSwitch(inst);
+                var it = sw.iterateCases();
+                while (it.next()) |case| try collectDeferredUnionInits(cg, analysis, use_counts, case.body);
+                try collectDeferredUnionInits(cg, analysis, use_counts, it.elseBody());
+            },
+            .@"try", .try_cold => try collectDeferredUnionInits(cg, analysis, use_counts, cg.air.unwrapTry(inst).else_body),
+            .try_ptr, .try_ptr_cold => try collectDeferredUnionInits(cg, analysis, use_counts, cg.air.unwrapTryPtr(inst).else_body),
+            .store, .store_safe => {
+                if (cg.elided_init_stores.contains(inst)) continue;
+                const bin_op = datas[@backingInt(inst)].bin_op;
+                const rhs_idx = bin_op.rhs.toIndex() orelse continue;
+                if (tags[@backingInt(rhs_idx)] != .union_init) continue;
+                if (use_counts[@backingInt(rhs_idx)] != 1) continue;
+                if (cg.promoted_insts.contains(rhs_idx)) continue;
+                if (analysis.getRef(bin_op.lhs)) |lhs_ref| {
+                    if (!analysis.roots.items[lhs_ref.root_id].escaped) continue;
+                }
+                const ptr_ty = cg.typeOf(bin_op.lhs);
+                const ptr_info = ptr_ty.ptrInfo(zcu);
+                if (ptr_info.flags.is_volatile or !isNonBitpackedPtr(ptr_info)) continue;
+                const union_ty = cg.typeOfIndex(rhs_idx);
+                if (!union_ty.hasRuntimeBits(zcu) or !isByRef(union_ty, zcu, cg.target)) continue;
+                if (union_ty.containerLayout(zcu) != .auto) continue;
+                const layout = union_ty.unionGetLayout(zcu);
+                if (layout.payload_size == 0) continue;
+                const union_obj = zcu.typeToUnion(union_ty) orelse continue;
+                const ty_pl = datas[@backingInt(rhs_idx)].ty_pl;
+                const extra = cg.air.extraData(Air.UnionInit, ty_pl.payload).data;
+                const field_ty = Type.fromInterned(union_obj.field_types.get(ip)[extra.field_index]);
+                if (field_ty.hasRuntimeBits(zcu) and isByRef(field_ty, zcu, cg.target)) continue;
+                if (field_ty.abiSize(zcu) + layout.tag_size >= union_ty.abiSize(zcu)) continue;
+                try cg.deferred_union_inits.put(cg.gpa, rhs_idx, .{
+                    .field_ty = field_ty,
+                    .tag_ty = .fromInterned(union_obj.enum_tag_type),
+                });
+            },
+            else => {},
+        }
+    }
 }
 
 test {
