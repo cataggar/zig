@@ -107,11 +107,14 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
     @memset(locals_compacted, false);
 
     var has_simd_cache: ?bool = null;
+    var func_arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer func_arena_state.deinit();
 
     for (module.num_func_imports..module.funcs.items.len) |i| {
         const func = &module.funcs.items[i];
         if (func.is_import or func.code_bytes.len == 0) continue;
-        if (try optimizeFuncBody(allocator, module, func, options.optimize_mode, false, &has_simd_cache)) {
+        defer _ = func_arena_state.reset(.{ .retain_with_limit = 1024 * 1024 });
+        if (try optimizeFuncBody(allocator, func_arena_state.allocator(), module, func, options.optimize_mode, false, &has_simd_cache)) {
             locals_compacted[i] = true;
         }
     }
@@ -130,7 +133,8 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
             if (!any_inlined) break;
             for (module.num_func_imports..module.funcs.items.len) |i| {
                 if (modified_funcs[i]) {
-                    if (try optimizeFuncBody(allocator, module, &module.funcs.items[i], options.optimize_mode, true, &has_simd_cache)) {
+                    defer _ = func_arena_state.reset(.{ .retain_with_limit = 1024 * 1024 });
+                    if (try optimizeFuncBody(allocator, func_arena_state.allocator(), module, &module.funcs.items[i], options.optimize_mode, true, &has_simd_cache)) {
                         locals_compacted[i] = true;
                     }
                 }
@@ -811,15 +815,13 @@ inline fn maxMemArgOffset(is_64: bool) u64 {
 
 fn optimizeFuncBody(
     allocator: std.mem.Allocator,
-    module: *const Mod.Module,
+    arena: std.mem.Allocator,
+    module: *Mod.Module,
     func: *Mod.Func,
     optimize_mode: OptimizeMode,
     is_post_inline: bool,
     has_simd_cache: *?bool,
 ) Error!bool {
-    var arena_state = std.heap.ArenaAllocator.init(allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const is_64 = moduleIsMemory64(module);
 
     var pos: usize = 0;
@@ -854,6 +856,8 @@ fn optimizeFuncBody(
             break;
         }
     }
+
+    _ = try outlineSharedShadowStackEpilogue(arena, module, func, &root_list, is_64);
 
     const compacted = compactLocals(arena, module, func, &root_list) catch return error.OutOfMemory;
 
@@ -5631,6 +5635,184 @@ fn tryPopPureSingleValueExpr(out: *InstrList) bool {
     return true;
 }
 
+const LiveBits = [32]u64;
+const max_structured_liveness_locals: usize = 2048;
+
+fn liveWordCount(total_locals: usize) usize {
+    return (total_locals + 63) >> 6;
+}
+
+fn liveBitTest(bits: LiveBits, idx: u32) bool {
+    return (bits[idx >> 6] & (@as(u64, 1) << @as(u6, @intCast(idx & 63)))) != 0;
+}
+
+fn liveBitSet(bits: *LiveBits, idx: u32) void {
+    bits[idx >> 6] |= (@as(u64, 1) << @as(u6, @intCast(idx & 63)));
+}
+
+fn liveBitClear(bits: *LiveBits, idx: u32) void {
+    bits[idx >> 6] &= ~(@as(u64, 1) << @as(u6, @intCast(idx & 63)));
+}
+
+fn liveBitsZero(bits: *LiveBits, words: usize) void {
+    @memset(bits[0..words], 0);
+}
+
+fn liveBitsCopy(dst: *LiveBits, src: *const LiveBits, words: usize) void {
+    @memcpy(dst[0..words], src[0..words]);
+}
+
+fn liveBitsOrInPlace(dst: *LiveBits, src: *const LiveBits, words: usize) void {
+    for (0..words) |k| dst[k] |= src[k];
+}
+
+fn liveBitsSetAll(out: *LiveBits, total_locals: usize, words: usize) void {
+    const full_words = total_locals >> 6;
+    for (0..full_words) |k| out[k] = std.math.maxInt(u64);
+    const rem = total_locals & 63;
+    if (rem > 0) {
+        out[full_words] = (@as(u64, 1) << @as(u6, @intCast(rem))) - 1;
+        if (full_words + 1 < words) @memset(out[full_words + 1 .. words], 0);
+    } else if (full_words < words) {
+        @memset(out[full_words..words], 0);
+    }
+}
+
+fn eliminateDeadLocalsStructured(
+    arena: std.mem.Allocator,
+    targets: *std.ArrayListUnmanaged(LiveBits),
+    list: *InstrList,
+    live: *LiveBits,
+    total_locals: usize,
+    dry_run: bool,
+    loop_depth: u32,
+) Error!bool {
+    const words = liveWordCount(total_locals);
+    var changed = false;
+    var i: usize = list.items.len;
+    while (i > 0) {
+        i -= 1;
+        switch (list.items[i]) {
+            .unreachable_, .return_, .return_call, .return_call_indirect => {
+                liveBitsZero(live, words);
+            },
+            .br => |d| {
+                if (d >= targets.items.len) {
+                    liveBitsZero(live, words);
+                } else {
+                    liveBitsCopy(live, &targets.items[targets.items.len - 1 - d], words);
+                }
+            },
+            .br_if => |d| {
+                if (d < targets.items.len) {
+                    liveBitsOrInPlace(live, &targets.items[targets.items.len - 1 - d], words);
+                }
+            },
+            .br_table => |tgts| {
+                liveBitsZero(live, words);
+                for (tgts) |d| {
+                    if (d < targets.items.len) {
+                        liveBitsOrInPlace(live, &targets.items[targets.items.len - 1 - d], words);
+                    }
+                }
+            },
+            .local_get => |x| {
+                if (x < total_locals) liveBitSet(live, x);
+            },
+            .local_set => |x| {
+                if (x < total_locals) {
+                    if (!dry_run and !liveBitTest(live.*, x)) {
+                        list.items[i] = .{ .local_set = types.invalid_index };
+                        changed = true;
+                    }
+                    liveBitClear(live, x);
+                }
+            },
+            .local_tee => |x| {
+                if (x < total_locals) {
+                    if (!dry_run and !liveBitTest(live.*, x)) {
+                        list.items[i] = .nop;
+                        changed = true;
+                    }
+                    liveBitClear(live, x);
+                }
+            },
+            .block => |*b| {
+                const slot = targets.addOne(arena) catch return error.OutOfMemory;
+                liveBitsCopy(slot, live, words);
+                if (try eliminateDeadLocalsStructured(arena, targets, &b.body, live, total_locals, dry_run, loop_depth)) {
+                    changed = true;
+                }
+                _ = targets.pop();
+            },
+            .if_ => |*if_inst| {
+                var after_if: LiveBits = undefined;
+                liveBitsCopy(&after_if, live, words);
+                const slot = targets.addOne(arena) catch return error.OutOfMemory;
+                liveBitsCopy(slot, &after_if, words);
+                var then_live: LiveBits = undefined;
+                liveBitsCopy(&then_live, &after_if, words);
+                if (try eliminateDeadLocalsStructured(arena, targets, &if_inst.then_body, &then_live, total_locals, dry_run, loop_depth)) {
+                    changed = true;
+                }
+                var else_live: LiveBits = undefined;
+                liveBitsCopy(&else_live, &after_if, words);
+                if (if_inst.has_else) {
+                    if (try eliminateDeadLocalsStructured(arena, targets, &if_inst.else_body, &else_live, total_locals, dry_run, loop_depth)) {
+                        changed = true;
+                    }
+                }
+                _ = targets.pop();
+                liveBitsCopy(live, &then_live, words);
+                liveBitsOrInPlace(live, &else_live, words);
+            },
+            .loop => |*l| {
+                var after_loop: LiveBits = undefined;
+                liveBitsCopy(&after_loop, live, words);
+                var loop_in: LiveBits = undefined;
+                liveBitsZero(&loop_in, words);
+                if (loop_depth >= 4) {
+                    liveBitsSetAll(&loop_in, total_locals, words);
+                } else {
+                    var converged = false;
+                    for (0..6) |_| {
+                        const slot = targets.addOne(arena) catch return error.OutOfMemory;
+                        liveBitsCopy(slot, &loop_in, words);
+                        var cur: LiveBits = undefined;
+                        liveBitsCopy(&cur, &after_loop, words);
+                        _ = try eliminateDeadLocalsStructured(arena, targets, &l.body, &cur, total_locals, true, loop_depth + 1);
+                        _ = targets.pop();
+                        var grew = false;
+                        for (0..words) |k| {
+                            const next_w = loop_in[k] | cur[k];
+                            if (next_w != loop_in[k]) {
+                                loop_in[k] = next_w;
+                                grew = true;
+                            }
+                        }
+                        if (!grew) {
+                            converged = true;
+                            break;
+                        }
+                    }
+                    if (!converged) liveBitsSetAll(&loop_in, total_locals, words);
+                }
+                const slot = targets.addOne(arena) catch return error.OutOfMemory;
+                liveBitsCopy(slot, &loop_in, words);
+                var cur: LiveBits = undefined;
+                liveBitsCopy(&cur, &after_loop, words);
+                if (try eliminateDeadLocalsStructured(arena, targets, &l.body, &cur, total_locals, dry_run, loop_depth + 1)) {
+                    changed = true;
+                }
+                _ = targets.pop();
+                liveBitsCopy(live, &cur, words);
+            },
+            else => {},
+        }
+    }
+    return changed;
+}
+
 fn eliminateOverwrittenLocalStores(
     state_buf: []u8,
     list: *InstrList,
@@ -5893,6 +6075,49 @@ fn unstackMultiParamLocalSets(arena: std.mem.Allocator, list: *InstrList) Error!
     return changed;
 }
 
+fn replaceNeverWrittenLocalsInSlice(
+    slice: []Instr,
+    param_count: u32,
+    write_counts: []const u32,
+    local_types: []const types.ValType,
+) bool {
+    var changed = false;
+    for (slice) |*inst| {
+        switch (inst.*) {
+            .local_get => |lidx| {
+                if (lidx >= param_count) {
+                    const slot = lidx - param_count;
+                    if (slot < local_types.len and lidx < write_counts.len and write_counts[lidx] == 0) {
+                        switch (local_types[slot]) {
+                            .i32 => {
+                                inst.* = .{ .i32_const = 0 };
+                                changed = true;
+                            },
+                            .i64 => {
+                                inst.* = .{ .i64_const = 0 };
+                                changed = true;
+                            },
+                            else => {},
+                        }
+                    }
+                }
+            },
+            .block => |*b| {
+                if (replaceNeverWrittenLocalsInSlice(b.body.items, param_count, write_counts, local_types)) changed = true;
+            },
+            .loop => |*l| {
+                if (replaceNeverWrittenLocalsInSlice(l.body.items, param_count, write_counts, local_types)) changed = true;
+            },
+            .if_ => |*i| {
+                if (replaceNeverWrittenLocalsInSlice(i.then_body.items, param_count, write_counts, local_types)) changed = true;
+                if (i.has_else and replaceNeverWrittenLocalsInSlice(i.else_body.items, param_count, write_counts, local_types)) changed = true;
+            },
+            else => {},
+        }
+    }
+    return changed;
+}
+
 fn simplifyLocals(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -5904,6 +6129,16 @@ fn simplifyLocals(
     var changed = try unstackMultiParamLocalSets(arena, root_list);
     const param_count: usize = if (getFuncSignature(module, func)) |sig| sig.params.len else 0;
     const total_locals: usize = param_count + func.local_types.items.len;
+
+    if (func.local_types.items.len > 0) {
+        const write_counts = gpa.alloc(u32, total_locals) catch return error.OutOfMemory;
+        defer gpa.free(write_counts);
+        @memset(write_counts, 0);
+        countLocalWritesInSlice(root_list.items, write_counts);
+        if (replaceNeverWrittenLocalsInSlice(root_list.items, @intCast(param_count), write_counts, func.local_types.items)) {
+            changed = true;
+        }
+    }
 
     const read_counts: []u32 = if (total_locals > 0) gpa.alloc(u32, total_locals) catch return error.OutOfMemory else &.{};
     defer if (total_locals > 0) gpa.free(read_counts);
@@ -5921,13 +6156,23 @@ fn simplifyLocals(
     defer bindings.deinit(gpa);
     if (try simplifyLocalsBlock(gpa, arena, root_list, &bindings, local_last_mod, &mod_seq, optimize_mode, read_counts)) changed = true;
 
-    const state_buf: []u8 = if (total_locals > 0) gpa.alloc(u8, total_locals) catch return error.OutOfMemory else &.{};
-    defer if (total_locals > 0) gpa.free(state_buf);
+    const state_buf: []u8 = if (total_locals > max_structured_liveness_locals) gpa.alloc(u8, total_locals) catch return error.OutOfMemory else &.{};
+    defer if (total_locals > max_structured_liveness_locals) gpa.free(state_buf);
+    var liveness_targets: std.ArrayListUnmanaged(LiveBits) = .empty;
+    defer liveness_targets.deinit(gpa);
 
     while (true) {
         var step_changed = false;
-        if (total_locals > 0 and eliminateOverwrittenLocalStores(state_buf, root_list, true)) step_changed = true;
         if (total_locals > 0) {
+            if (total_locals <= max_structured_liveness_locals) {
+                liveness_targets.clearRetainingCapacity();
+                var live_out: LiveBits = @splat(0);
+                if (try eliminateDeadLocalsStructured(gpa, &liveness_targets, root_list, &live_out, total_locals, false, 0)) {
+                    step_changed = true;
+                }
+            } else if (eliminateOverwrittenLocalStores(state_buf, root_list, true)) {
+                step_changed = true;
+            }
             @memset(read_counts, 0);
             countLocalReadsInSlice(root_list.items, read_counts);
         }
@@ -5984,6 +6229,121 @@ fn rewriteLocalIndices(list: *InstrList, param_count: u32, remap: []const u32) v
     }
 }
 
+const LocalLiveInfo = struct {
+    uses: u32 = 0,
+    min_pos: u32 = std.math.maxInt(u32),
+    max_pos: u32 = 0,
+    first_write_pos: u32 = std.math.maxInt(u32),
+    first_write_scope: u32 = std.math.maxInt(u32),
+    all_reads_dominated: bool = true,
+};
+
+const LoopSpan = struct {
+    start: u32,
+    end: u32,
+};
+
+fn collectLocalLiveInfo(
+    arena: std.mem.Allocator,
+    list: *const InstrList,
+    param_count: u32,
+    info: []LocalLiveInfo,
+    loops: *std.ArrayListUnmanaged(LoopSpan),
+    scope_active: *std.ArrayListUnmanaged(bool),
+    pos: *u32,
+    cur_scope: u32,
+) std.mem.Allocator.Error!void {
+    for (list.items) |inst| {
+        const cur_pos = pos.*;
+        pos.* += 1;
+        switch (inst) {
+            .local_set, .local_tee => |idx| {
+                if (idx >= param_count and idx - param_count < info.len) {
+                    const l = &info[idx - param_count];
+                    l.uses +|= 1;
+                    if (cur_pos < l.min_pos) l.min_pos = cur_pos;
+                    if (cur_pos > l.max_pos) l.max_pos = cur_pos;
+                    if (l.first_write_pos == std.math.maxInt(u32)) {
+                        l.first_write_pos = cur_pos;
+                        l.first_write_scope = cur_scope;
+                    }
+                }
+            },
+            .local_get => |idx| {
+                if (idx >= param_count and idx - param_count < info.len) {
+                    const l = &info[idx - param_count];
+                    l.uses +|= 1;
+                    if (cur_pos < l.min_pos) l.min_pos = cur_pos;
+                    if (cur_pos > l.max_pos) l.max_pos = cur_pos;
+                    if (l.first_write_pos == std.math.maxInt(u32) or
+                        cur_pos <= l.first_write_pos or
+                        !scope_active.items[l.first_write_scope])
+                    {
+                        l.all_reads_dominated = false;
+                    }
+                }
+            },
+            .block => |*b| {
+                const sub_scope: u32 = @intCast(scope_active.items.len);
+                try scope_active.append(arena, true);
+                try collectLocalLiveInfo(arena, &b.body, param_count, info, loops, scope_active, pos, sub_scope);
+                scope_active.items[sub_scope] = false;
+                pos.* += 1; // end
+            },
+            .loop => |*l| {
+                const loop_start = cur_pos;
+                const loop_idx = loops.items.len;
+                try loops.append(arena, .{ .start = loop_start, .end = loop_start });
+                const sub_scope: u32 = @intCast(scope_active.items.len);
+                try scope_active.append(arena, true);
+                try collectLocalLiveInfo(arena, &l.body, param_count, info, loops, scope_active, pos, sub_scope);
+                scope_active.items[sub_scope] = false;
+                loops.items[loop_idx].end = pos.*;
+                pos.* += 1; // end
+            },
+            .if_ => |*i| {
+                const then_scope: u32 = @intCast(scope_active.items.len);
+                try scope_active.append(arena, true);
+                try collectLocalLiveInfo(arena, &i.then_body, param_count, info, loops, scope_active, pos, then_scope);
+                scope_active.items[then_scope] = false;
+                pos.* += 1; // else/end
+                if (i.has_else) {
+                    const else_scope: u32 = @intCast(scope_active.items.len);
+                    try scope_active.append(arena, true);
+                    try collectLocalLiveInfo(arena, &i.else_body, param_count, info, loops, scope_active, pos, else_scope);
+                    scope_active.items[else_scope] = false;
+                    pos.* += 1; // end
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn colorableValTypeBucket(vt: types.ValType) ?usize {
+    return switch (vt) {
+        .i32 => 0,
+        .i64 => 1,
+        .f32 => 2,
+        .f64 => 3,
+        .v128 => 4,
+        else => null,
+    };
+}
+
+fn valTypeSortOrder(vt: types.ValType) u8 {
+    return switch (vt) {
+        .i32 => 0,
+        .i64 => 1,
+        .f32 => 2,
+        .f64 => 3,
+        .v128 => 4,
+        .funcref => 5,
+        .externref => 6,
+        else => 7,
+    };
+}
+
 fn compactLocals(
     arena: std.mem.Allocator,
     module: *const Mod.Module,
@@ -5995,43 +6355,383 @@ fn compactLocals(
 
     const sig = getFuncSignature(module, func) orelse return false;
     const param_count: u32 = @intCast(sig.params.len);
+    const has_type_idxs = func.local_type_idxs.items.len == num_locals;
 
-    const used = try arena.alloc(bool, num_locals);
-    @memset(used, false);
-    markUsedLocals(root_list, param_count, used);
+    const info = try arena.alloc(LocalLiveInfo, num_locals);
+    @memset(info, .{});
+    var loops: std.ArrayListUnmanaged(LoopSpan) = .empty;
+    var scope_active: std.ArrayListUnmanaged(bool) = .empty;
+    try scope_active.append(arena, true);
+    var pos: u32 = 0;
+    try collectLocalLiveInfo(arena, root_list, param_count, info, &loops, &scope_active, &pos, 0);
 
-    var all_used = true;
-    for (used) |u| {
-        if (!u) {
-            all_used = false;
-            break;
+    const ColorEntry = struct {
+        vt: types.ValType,
+        type_idx: u32,
+        uses: u32,
+        end_pos: u32,
+        first_orig: u32,
+    };
+    var colors: std.ArrayListUnmanaged(ColorEntry) = .empty;
+    const local_to_color = try arena.alloc(u32, num_locals);
+    @memset(local_to_color, types.invalid_index);
+
+    const ColorCand = struct {
+        slot: u32,
+        bucket: usize,
+        start: u32,
+        end: u32,
+    };
+    var cands: std.ArrayListUnmanaged(ColorCand) = .empty;
+
+    for (0..num_locals) |i| {
+        if (info[i].uses == 0) continue;
+        const vt = func.local_types.items[i];
+        const tidx = if (has_type_idxs) func.local_type_idxs.items[i] else types.invalid_index;
+        if (info[i].all_reads_dominated and tidx == types.invalid_index) {
+            if (colorableValTypeBucket(vt)) |bucket| {
+                const iv_start = info[i].min_pos;
+                var iv_end = info[i].max_pos;
+                for (loops.items) |lp| {
+                    if (iv_start < lp.start and iv_end > lp.start) {
+                        if (lp.end > iv_end) iv_end = lp.end;
+                    }
+                }
+                try cands.append(arena, .{
+                    .slot = @intCast(i),
+                    .bucket = bucket,
+                    .start = iv_start,
+                    .end = iv_end,
+                });
+                continue;
+            }
+        }
+        // Non-colorable local (may rely on zero-init or concrete ref type): dedicated color.
+        const cid: u32 = @intCast(colors.items.len);
+        try colors.append(arena, .{
+            .vt = vt,
+            .type_idx = tidx,
+            .uses = info[i].uses,
+            .end_pos = std.math.maxInt(u32),
+            .first_orig = @intCast(i),
+        });
+        local_to_color[i] = cid;
+    }
+
+    // Greedy linear-scan coloring per ValType bucket on strictly write-before-read locals.
+    std.mem.sort(ColorCand, cands.items, {}, struct {
+        fn lessThan(_: void, a: ColorCand, b: ColorCand) bool {
+            if (a.bucket != b.bucket) return a.bucket < b.bucket;
+            if (a.start != b.start) return a.start < b.start;
+            if (a.end != b.end) return a.end < b.end;
+            return a.slot < b.slot;
+        }
+    }.lessThan);
+
+    var bucket_colors: [5]std.ArrayListUnmanaged(u32) = @splat(.empty);
+    for (cands.items) |cand| {
+        var chosen: ?u32 = null;
+        for (bucket_colors[cand.bucket].items) |cid| {
+            if (colors.items[cid].end_pos < cand.start) {
+                chosen = cid;
+                break;
+            }
+        }
+        if (chosen) |cid| {
+            colors.items[cid].end_pos = cand.end;
+            colors.items[cid].uses +|= info[cand.slot].uses;
+            local_to_color[cand.slot] = cid;
+        } else {
+            const cid: u32 = @intCast(colors.items.len);
+            try colors.append(arena, .{
+                .vt = func.local_types.items[cand.slot],
+                .type_idx = types.invalid_index,
+                .uses = info[cand.slot].uses,
+                .end_pos = cand.end,
+                .first_orig = cand.slot,
+            });
+            try bucket_colors[cand.bucket].append(arena, cid);
+            local_to_color[cand.slot] = cid;
         }
     }
-    if (all_used) return false;
+
+    // Sort final colors by ValType bucket (keeps local decl RLE compact) and descending
+    // reference frequency so the hottest locals receive 1-byte ULEB128 indices (< 128).
+    const order = try arena.alloc(u32, colors.items.len);
+    for (order, 0..) |*dst, idx| dst.* = @intCast(idx);
+    const OrderCtx = struct {
+        entries: []const ColorEntry,
+        fn lessThan(ctx: @This(), a: u32, b: u32) bool {
+            const ea = ctx.entries[a];
+            const eb = ctx.entries[b];
+            const oa = valTypeSortOrder(ea.vt);
+            const ob = valTypeSortOrder(eb.vt);
+            if (oa != ob) return oa < ob;
+            if (ea.uses != eb.uses) return ea.uses > eb.uses;
+            return ea.first_orig < eb.first_orig;
+        }
+    };
+    std.mem.sort(u32, order, OrderCtx{ .entries = colors.items }, OrderCtx.lessThan);
+
+    const color_to_new = try arena.alloc(u32, colors.items.len);
+    for (order, 0..) |cid, new_pos| {
+        color_to_new[cid] = param_count + @as(u32, @intCast(new_pos));
+    }
 
     const remap = try arena.alloc(u32, num_locals);
-    const has_type_idxs = func.local_type_idxs.items.len == num_locals;
-    var write_idx: usize = 0;
+    var any_change = colors.items.len != num_locals;
     for (0..num_locals) |i| {
-        if (used[i]) {
-            remap[i] = param_count + @as(u32, @intCast(write_idx));
-            func.local_types.items[write_idx] = func.local_types.items[i];
-            if (has_type_idxs) {
-                func.local_type_idxs.items[write_idx] = func.local_type_idxs.items[i];
-            }
-            write_idx += 1;
+        if (local_to_color[i] != types.invalid_index) {
+            const new_idx = color_to_new[local_to_color[i]];
+            remap[i] = new_idx;
+            if (new_idx != param_count + @as(u32, @intCast(i))) any_change = true;
         } else {
             remap[i] = types.invalid_index;
         }
     }
-    func.local_types.shrinkRetainingCapacity(write_idx);
+    if (!any_change) return false;
+
+    for (order, 0..) |cid, new_pos| {
+        func.local_types.items[new_pos] = colors.items[cid].vt;
+        if (has_type_idxs) {
+            func.local_type_idxs.items[new_pos] = colors.items[cid].type_idx;
+        }
+    }
+    func.local_types.shrinkRetainingCapacity(colors.items.len);
     if (has_type_idxs) {
-        func.local_type_idxs.shrinkRetainingCapacity(write_idx);
+        func.local_type_idxs.shrinkRetainingCapacity(colors.items.len);
     } else {
         func.local_type_idxs.clearRetainingCapacity();
     }
 
     rewriteLocalIndices(root_list, param_count, remap);
+    return true;
+}
+
+fn valTypeByteForBlock(vt: types.ValType) ?u8 {
+    return switch (vt) {
+        .i32 => 0x7f,
+        .i64 => 0x7e,
+        .f32 => 0x7d,
+        .f64 => 0x7c,
+        .v128 => 0x7b,
+        .funcref => 0x70,
+        .externref => 0x6f,
+        else => null,
+    };
+}
+
+fn findOrAddEmptyParamBlockType(module: *Mod.Module, results: []const types.ValType) Error!?BlockTypeBytes {
+    var bt: BlockTypeBytes = .{};
+    if (results.len == 0) {
+        bt.bytes[0] = 0x40;
+        bt.len = 1;
+        return bt;
+    }
+    if (results.len == 1) {
+        bt.bytes[0] = valTypeByteForBlock(results[0]) orelse return null;
+        bt.len = 1;
+        return bt;
+    }
+    for (results) |r| {
+        if (valTypeByteForBlock(r) == null) return null;
+    }
+    var found_idx: ?u32 = null;
+    for (module.module_types.items, 0..) |entry, idx| {
+        switch (entry) {
+            .func_type => |ft| {
+                if (ft.params.len == 0 and ft.result_type_idxs.len == 0 and
+                    std.mem.eql(types.ValType, ft.results, results))
+                {
+                    found_idx = @intCast(idx);
+                    break;
+                }
+            },
+            else => {},
+        }
+    }
+    const type_idx: u32 = found_idx orelse blk: {
+        const old_len = module.module_types.items.len;
+        const dup_results = module.allocator.dupe(types.ValType, results) catch return error.OutOfMemory;
+        errdefer module.allocator.free(dup_results);
+        module.module_types.append(module.allocator, .{
+            .func_type = .{
+                .params = &.{},
+                .results = dup_results,
+            },
+        }) catch return error.OutOfMemory;
+        if (module.type_meta.items.len == old_len) {
+            module.type_meta.append(module.allocator, .{}) catch return error.OutOfMemory;
+        }
+        break :blk @intCast(old_len);
+    };
+    // Encode non-negative type_idx as s33 signed LEB128.
+    var v: u64 = type_idx;
+    var n: u8 = 0;
+    while (true) {
+        const byte: u8 = @intCast(v & 0x7f);
+        v >>= 7;
+        if (v == 0 and (byte & 0x40) == 0) {
+            bt.bytes[n] = byte;
+            n += 1;
+            break;
+        }
+        bt.bytes[n] = byte | 0x80;
+        n += 1;
+    }
+    bt.len = n;
+    return bt;
+}
+
+fn sliceWritesLocal(slice: []const Instr, target_local: u32) bool {
+    for (slice) |inst| {
+        switch (inst) {
+            .local_set, .local_tee => |idx| if (idx == target_local) return true,
+            .block => |b| if (sliceWritesLocal(b.body.items, target_local)) return true,
+            .loop => |l| if (sliceWritesLocal(l.body.items, target_local)) return true,
+            .if_ => |i| {
+                if (sliceWritesLocal(i.then_body.items, target_local)) return true;
+                if (i.has_else and sliceWritesLocal(i.else_body.items, target_local)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn countSpRestoreReturns(slice: []const Instr, sp_save: u32) usize {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < slice.len) {
+        if (i + 2 < slice.len and
+            slice[i] == .local_get and slice[i].local_get == sp_save and
+            slice[i + 1] == .raw and std.mem.eql(u8, slice[i + 1].raw, &.{ 0x24, 0x00 }) and
+            slice[i + 2] == .return_)
+        {
+            count += 1;
+            i += 3;
+            continue;
+        }
+        switch (slice[i]) {
+            .block => |b| count += countSpRestoreReturns(b.body.items, sp_save),
+            .loop => |l| count += countSpRestoreReturns(l.body.items, sp_save),
+            .if_ => |if_inst| {
+                count += countSpRestoreReturns(if_inst.then_body.items, sp_save);
+                if (if_inst.has_else) count += countSpRestoreReturns(if_inst.else_body.items, sp_save);
+            },
+            else => {},
+        }
+        i += 1;
+    }
+    return count;
+}
+
+fn rewriteSpRestoreReturns(
+    arena: std.mem.Allocator,
+    slice: []const Instr,
+    sp_save: u32,
+    depth: u32,
+    out: *InstrList,
+) Error!void {
+    out.ensureTotalCapacity(arena, slice.len) catch return error.OutOfMemory;
+    var i: usize = 0;
+    while (i < slice.len) {
+        if (i + 2 < slice.len and
+            slice[i] == .local_get and slice[i].local_get == sp_save and
+            slice[i + 1] == .raw and std.mem.eql(u8, slice[i + 1].raw, &.{ 0x24, 0x00 }) and
+            slice[i + 2] == .return_)
+        {
+            if (!(depth == 0 and i + 3 == slice.len)) {
+                out.append(arena, .{ .br = depth }) catch return error.OutOfMemory;
+            }
+            i += 3;
+            continue;
+        }
+        switch (slice[i]) {
+            .block => |b_in| {
+                var b = b_in;
+                var new_body: InstrList = .empty;
+                try rewriteSpRestoreReturns(arena, b.body.items, sp_save, depth + 1, &new_body);
+                b.body = new_body;
+                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+            },
+            .loop => |l_in| {
+                var l = l_in;
+                var new_body: InstrList = .empty;
+                try rewriteSpRestoreReturns(arena, l.body.items, sp_save, depth + 1, &new_body);
+                l.body = new_body;
+                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+            },
+            .if_ => |if_in| {
+                var if_inst = if_in;
+                var new_then: InstrList = .empty;
+                try rewriteSpRestoreReturns(arena, if_inst.then_body.items, sp_save, depth + 1, &new_then);
+                if_inst.then_body = new_then;
+                if (if_inst.has_else) {
+                    var new_else: InstrList = .empty;
+                    try rewriteSpRestoreReturns(arena, if_inst.else_body.items, sp_save, depth + 1, &new_else);
+                    if_inst.else_body = new_else;
+                }
+                out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
+            },
+            else => out.append(arena, slice[i]) catch return error.OutOfMemory,
+        }
+        i += 1;
+    }
+}
+
+fn outlineSharedShadowStackEpilogue(
+    arena: std.mem.Allocator,
+    module: *Mod.Module,
+    func: *const Mod.Func,
+    root_list: *InstrList,
+    is_64: bool,
+) Error!bool {
+    const items = root_list.items;
+    if (items.len < 8) return false;
+    const sub_op = ptrSubOp(is_64);
+
+    // Match non-leaf shadow-stack prologue:
+    // global.get 0; local.tee $sp_save; ptr.const $sz; ptr.sub; local.tee/set $fp; global.set 0
+    if (items[0] != .raw or !std.mem.eql(u8, items[0].raw, &.{ 0x23, 0x00 })) return false;
+    if (items[1] != .local_tee) return false;
+    const cand_sz = matchPtrConst(items[2], is_64) orelse return false;
+    if (cand_sz <= 0) return false;
+    if (items[3] != .numeric_op or items[3].numeric_op != sub_op) return false;
+    if (items[4] != .local_tee and items[4] != .local_set) return false;
+    if (items[5] != .raw or !std.mem.eql(u8, items[5].raw, &.{ 0x24, 0x00 })) return false;
+
+    const sp_save = items[1].local_tee;
+    const fp = if (items[4] == .local_tee) items[4].local_tee else items[4].local_set;
+    if (sp_save == fp) return false;
+
+    const body = items[6..];
+    if (body.len == 0) return false;
+    if (!body[body.len - 1].isUnconditionalTransfer()) return false;
+    if (sliceWritesLocal(body, sp_save)) return false;
+    if (hasBranchToDepth(body, 0)) return false;
+
+    const ret_count = countSpRestoreReturns(body, sp_save);
+    if (ret_count < 4) return false;
+
+    const sig = getFuncSignature(module, func) orelse return false;
+    const bt = (try findOrAddEmptyParamBlockType(module, sig.results)) orelse return false;
+
+    var new_body: InstrList = .empty;
+    try rewriteSpRestoreReturns(arena, body, sp_save, 0, &new_body);
+
+    var new_root: InstrList = .empty;
+    new_root.ensureTotalCapacity(arena, 9) catch return error.OutOfMemory;
+    new_root.appendSlice(arena, items[0..6]) catch return error.OutOfMemory;
+    new_root.append(arena, .{
+        .block = .{
+            .block_type = bt,
+            .body = new_body,
+        },
+    }) catch return error.OutOfMemory;
+    new_root.append(arena, .{ .local_get = sp_save }) catch return error.OutOfMemory;
+    new_root.append(arena, .{ .raw = items[5].raw }) catch return error.OutOfMemory; // global.set 0
+    root_list.* = new_root;
     return true;
 }
 
@@ -7498,7 +8198,33 @@ fn simplifyControlFlow(arena: std.mem.Allocator, list: *InstrList) Error!bool {
                     continue;
                 }
             },
-            .block => |b_inst| {
+            .block => |b_inst_in| {
+                var b_inst = b_inst_in;
+                // Identity `!void` error-forwarding block tail:
+                // `local.set X; block { local.get X; i32.eqz; br_if 0; local.get X; br 1; end }; i32.const 0; br 0`
+                // inside a `block (result i32)` is equivalent to `local.tee X; br 0` (leaving the value on stack).
+                if (b_inst.block_type.len == 1 and b_inst.block_type.bytes[0] == 0x7f and b_inst.body.items.len >= 4) {
+                    const n = b_inst.body.items.len;
+                    if (b_inst.body.items[n - 1] == .br and b_inst.body.items[n - 1].br == 0 and
+                        b_inst.body.items[n - 2] == .i32_const and b_inst.body.items[n - 2].i32_const == 0 and
+                        b_inst.body.items[n - 3] == .block and b_inst.body.items[n - 4] == .local_set)
+                    {
+                        const x = b_inst.body.items[n - 4].local_set;
+                        const inner = b_inst.body.items[n - 3].block;
+                        if (inner.block_type.isEmpty() and inner.body.items.len == 5 and
+                            inner.body.items[0] == .local_get and inner.body.items[0].local_get == x and
+                            inner.body.items[1] == .numeric_op and inner.body.items[1].numeric_op == 0x45 and
+                            inner.body.items[2] == .br_if and inner.body.items[2].br_if == 0 and
+                            inner.body.items[3] == .local_get and inner.body.items[3].local_get == x and
+                            inner.body.items[4] == .br and inner.body.items[4].br == 1)
+                        {
+                            b_inst.body.items[n - 4] = .{ .local_tee = x };
+                            b_inst.body.items[n - 3] = .{ .br = 0 };
+                            b_inst.body.items.len = n - 2;
+                            changed = true;
+                        }
+                    }
+                }
                 if ((b_inst.block_type.isEmpty() and b_inst.body.items.len == 0) or
                     canInlineBlock(b_inst.body.items))
                 {
@@ -7509,6 +8235,21 @@ fn simplifyControlFlow(arena: std.mem.Allocator, list: *InstrList) Error!bool {
                 }
                 if (b_inst.block_type.isEmpty()) {
                     const items = b_inst.body.items;
+                    if (items.len >= 3 and
+                        items[items.len - 2] == .br_if and items[items.len - 2].br_if == 0 and
+                        items[items.len - 1] == .br and items[items.len - 1].br >= 1)
+                    {
+                        const cond_slice = items[0 .. items.len - 2];
+                        if (isBranchFreeStraightLine(cond_slice) and
+                            sliceStackDelta(cond_slice) == @as(?isize, 1))
+                        {
+                            out.appendSlice(arena, cond_slice) catch return error.OutOfMemory;
+                            out.append(arena, .{ .numeric_op = 0x45 }) catch return error.OutOfMemory; // i32.eqz
+                            out.append(arena, .{ .br_if = items[items.len - 1].br - 1 }) catch return error.OutOfMemory;
+                            changed = true;
+                            continue;
+                        }
+                    }
                     if (items.len == 3 and
                         isPureZeroPopInstr(items[0]) and
                         items[1] == .br_if and items[1].br_if == 0 and
@@ -7579,6 +8320,8 @@ fn simplifyControlFlow(arena: std.mem.Allocator, list: *InstrList) Error!bool {
                         }
                     }
                 }
+                out.append(arena, .{ .block = b_inst }) catch return error.OutOfMemory;
+                continue;
             },
             else => {},
         }
@@ -13409,11 +14152,14 @@ test "Optimizer: contiguous constant scalar store coalescing and trailing self-o
         defer allocator.free(wasm);
 
         var has_simd_cache: ?bool = null;
-        _ = try optimizeFuncBody(allocator, &mod, &mod.funcs.items[0], .fast, false, &has_simd_cache);
+        var func_arena = std.heap.ArenaAllocator.init(allocator);
+        defer func_arena.deinit();
+        _ = try optimizeFuncBody(allocator, func_arena.allocator(), &mod, &mod.funcs.items[0], .fast, false, &has_simd_cache);
+        _ = func_arena.reset(.retain_capacity);
         try testing.expectEqual(@as(?bool, false), has_simd_cache);
         // Verify `has_simd_cache` is reused directly without rescanning `mod`:
         has_simd_cache = true;
-        _ = try optimizeFuncBody(allocator, &mod, &mod.funcs.items[1], .fast, false, &has_simd_cache);
+        _ = try optimizeFuncBody(allocator, func_arena.allocator(), &mod, &mod.funcs.items[1], .fast, false, &has_simd_cache);
         try testing.expectEqual(@as(?bool, true), has_simd_cache);
         {
             var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -13887,4 +14633,281 @@ test "Optimizer: .fast mode inlines tiny leaf helpers into large (>16KB) callers
 
     // `func 0` must be inlined into the >16KB caller and dead-stripped, leaving 1 function.
     try testing.expectEqual(@as(usize, 1), opt_mod.funcs.items.len);
+}
+
+test "Optimizer: cond_br block folding, never-written zeroing, live-interval coloring, and shared epilogue (#245)" {
+    const allocator = testing.allocator;
+
+    // 1. cond_br wrapper folding + never-written i32 local zero replacement
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        const params = try allocator.dupe(types.ValType, &.{ .i32, .i32 });
+        const results = try allocator.dupe(types.ValType, &.{.i32});
+        try mod.module_types.append(allocator, .{ .func_type = .{ .params = params, .results = results } });
+
+        // local 2 (i32): never written -> local.get 2 becomes i32.const 0
+        // local 3 (i32): temp holding comparison before `block { local.get 3; br_if 0; br 1; end }`
+        const code = [_]u8{
+            0x02, 0x40, // block (@outer)
+            0x20, 0x00, // local.get 0
+            0x20, 0x01, // local.get 1
+            0x4f, // i32.ge_u
+            0x21, 0x03, // local.set 3
+            0x02, 0x40, // block (@inner)
+            0x20, 0x03, // local.get 3
+            0x0d, 0x00, // br_if 0
+            0x0c, 0x01, // br 1
+            0x0b, // end (@inner)
+            0x20, 0x02, // local.get 2 (never written -> i32.const 0)
+            0x0f, // return
+            0x0b, // end (@outer)
+            0x41, 0x07, // i32.const 7
+            0x0b, // end
+        };
+        var f: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &code };
+        try f.local_types.appendSlice(allocator, &.{ .i32, .i32 });
+        try mod.funcs.append(allocator, f);
+        try mod.exports.append(allocator, .{ .name = "f", .kind = .func, .var_ = .{ .index = 0 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // Both locals eliminated (never-written local 2 -> i32.const 0; temp local 3 folded away).
+        try testing.expectEqual(@as(usize, 0), opt_mod.funcs.items[0].local_types.items.len);
+        // Should contain i32.lt_u (0x49) and only 1 block (0x02), no i32.ge_u (0x4f).
+        var block_cnt: usize = 0;
+        var has_lt_u = false;
+        for (opt_mod.funcs.items[0].code_bytes) |b| {
+            if (b == 0x02) block_cnt += 1;
+            if (b == 0x49) has_lt_u = true;
+        }
+        try testing.expectEqual(@as(usize, 1), block_cnt);
+        try testing.expect(has_lt_u);
+    }
+
+    // 2. Live-interval local coloring coalesces disjoint switch-arm locals while preserving
+    //    read-before-write zero-init locals and loop-carried locals.
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        const params = try allocator.dupe(types.ValType, &.{.i32});
+        const results = try allocator.dupe(types.ValType, &.{.i32});
+        try mod.module_types.append(allocator, .{ .func_type = .{ .params = params, .results = results } });
+
+        // local 1 (i32): arm 0 write-before-read temp (reads from memory so not const-folded)
+        // local 2 (i32): arm 1 write-before-read temp (disjoint from arm 0 -> coalesced with local 1!)
+        // local 3 (i32): read-before-write zero-init local (read in loop before write -> NOT merged!)
+        const code = [_]u8{
+            0x02, 0x40, // block (@exit)
+            0x02, 0x40, // block (@arm1)
+            0x02, 0x40, // block (@arm0)
+            0x20, 0x00, // local.get 0
+            0x0e, 0x01, 0x00, 0x01, // br_table 0 1
+            0x0b, // end (@arm0)
+            0x20, 0x00, 0x28, 0x02, 0x00, // local.get 0; i32.load
+            0x21, 0x01, // local.set 1
+            0x20, 0x01, 0x20, 0x01, 0x6c, // local.get 1; local.get 1; i32.mul
+            0x20, 0x00, 0x36, 0x02, 0x04, // store so local 1 is genuinely live across a side effect
+            0x0c, 0x01, // br @exit
+            0x0b, // end (@arm1)
+            0x20, 0x00, 0x28, 0x02, 0x08, // local.get 0; i32.load offset=8
+            0x21, 0x02, // local.set 2
+            0x20, 0x02, 0x20, 0x02, 0x6c, // local.get 2; local.get 2; i32.mul
+            0x20, 0x00, 0x36, 0x02, 0x0c, // store
+            0x0c, 0x00, // br @exit
+            0x0b, // end (@exit)
+            0x03, 0x40, // loop
+            0x20, 0x03, // local.get 3 (read before write -> zero-init on first iter!)
+            0x41, 0x01, 0x6a, // i32.const 1; i32.add
+            0x22, 0x03, // local.tee 3
+            0x20, 0x00, 0x49, // local.get 0; i32.lt_u
+            0x0d, 0x00, // br_if 0
+            0x0b, // end loop
+            0x20, 0x03, // local.get 3
+            0x0b, // end
+        };
+        var f: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &code };
+        try f.local_types.appendSlice(allocator, &.{ .i32, .i32, .i32 });
+        try mod.funcs.append(allocator, f);
+        try mod.exports.append(allocator, .{ .name = "g", .kind = .func, .var_ = .{ .index = 0 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // 3 locals collapse to 2 (arm 0 local 1 + arm 1 local 2 share 1 slot; zero-init local 3 stays distinct).
+        try testing.expectEqual(@as(usize, 2), opt_mod.funcs.items[0].local_types.items.len);
+    }
+
+    // 3. Shared shadow-stack return epilogue outlining for multi-return multivalue function
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        const params = try allocator.dupe(types.ValType, &.{.i32});
+        const results = try allocator.dupe(types.ValType, &.{ .i32, .i32 });
+        try mod.module_types.append(allocator, .{ .func_type = .{ .params = params, .results = results } });
+
+        // Non-leaf shadow-stack frame (local 1 = sp_save, local 2 = fp) with 4 early returns
+        // returning `(i32, i32)` and touching `fp` via an external call so frame isn't stripped.
+        const callee_params = try allocator.dupe(types.ValType, &.{.i32});
+        try mod.module_types.append(allocator, .{ .func_type = .{ .params = callee_params, .results = &.{} } });
+        try mod.imports.append(allocator, .{
+            .module_name = "env",
+            .field_name = "sink",
+            .kind = .func,
+            .func = .{ .type_var = .{ .index = 1 } },
+        });
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 1 } }, .is_import = true });
+        mod.num_func_imports = 1;
+
+        const code = [_]u8{
+            0x23, 0x00, // global.get 0
+            0x22, 0x01, // local.tee 1 (sp_save)
+            0x41, 0x10, // i32.const 16
+            0x6b, // i32.sub
+            0x22, 0x02, // local.tee 2 (fp)
+            0x24, 0x00, // global.set 0
+            0x20, 0x02, 0x10, 0x00, // local.get 2; call $sink (prevents frame stripping)
+            0x02, 0x40, // block
+            0x20, 0x00, 0x41, 0x01, 0x47, 0x0d, 0x00, // if p0 == 1
+            0x41, 0x0a, 0x41, 0x01, 0x20, 0x01, 0x24, 0x00, 0x0f, // return (10, 1)
+            0x0b,
+            0x02, 0x40, // block
+            0x20, 0x00, 0x41, 0x02, 0x47, 0x0d, 0x00, // if p0 == 2
+            0x41, 0x14, 0x41, 0x02, 0x20, 0x01, 0x24, 0x00, 0x0f, // return (20, 2)
+            0x0b,
+            0x02, 0x40, // block
+            0x20, 0x00, 0x41, 0x03, 0x47, 0x0d, 0x00, // if p0 == 3
+            0x41, 0x1e, 0x41, 0x03, 0x20, 0x01, 0x24, 0x00, 0x0f, // return (30, 3)
+            0x0b,
+            0x41, 0x28, 0x41, 0x04, 0x20, 0x01, 0x24, 0x00, 0x0f, // return (40, 4)
+            0x0b, // end
+        };
+        var f: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &code };
+        try f.local_types.appendSlice(allocator, &.{ .i32, .i32 });
+        try mod.funcs.append(allocator, f);
+        try mod.exports.append(allocator, .{ .name = "multi_ret", .kind = .func, .var_ = .{ .index = 1 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // All 4 `global.set 0; return` epilogues collapse into 1 shared epilogue (2 total global.set 0: prologue + epilogue).
+        var global_set_cnt: usize = 0;
+        var ret_cnt: usize = 0;
+        const opt_bytes = opt_mod.funcs.items[1].code_bytes;
+        var p: usize = 0;
+        while (p < opt_bytes.len) {
+            const dec = try instr.decode(opt_bytes, &p);
+            if (dec.prefix == 0 and dec.code == 0x24) global_set_cnt += 1;
+            if (dec.prefix == 0 and dec.code == 0x0f) ret_cnt += 1;
+            try instr.skipImmediates(dec.shape, opt_bytes, &p);
+        }
+        try testing.expectEqual(@as(usize, 2), global_set_cnt);
+        try testing.expectEqual(@as(usize, 0), ret_cnt);
+    }
+
+    // 4. Structured backward liveness DSE kills dead local.tee before `i32.eqz; br_if 0`
+    //    even when the same local is live in a later block, unlocking `i32.ge_u; i32.eqz -> i32.lt_u`,
+    //    and collapses the `!void` error-forwarding identity block.
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        const params = try allocator.dupe(types.ValType, &.{ .i32, .i32 });
+        const results = try allocator.dupe(types.ValType, &.{.i32});
+        try mod.module_types.append(allocator, .{ .func_type = .{ .params = params, .results = results } });
+
+        // local 2 (i32): tee'd between `i32.ge_u` and `i32.eqz; br_if 0` (dead on BOTH sides of br_if 0!),
+        // then written and read later inside a loop (so global read_counts[2] > 0!).
+        const code = [_]u8{
+            0x02, 0x7f, // block (result i32) (@outer)
+            0x02, 0x7f, // block (result i32) (@inner_eu)
+            0x02, 0x40, // block (@cond)
+            0x20, 0x00, // local.get 0
+            0x20, 0x01, // local.get 1
+            0x4f, // i32.ge_u
+            0x22, 0x02, // local.tee 2 (dead before overwrite!)
+            0x45, // i32.eqz
+            0x0d, 0x00, // br_if 0 (@cond)
+            0x41, 0x2a, // i32.const 42
+            0x0c, 0x01, // br 1 (@inner_eu)
+            0x0b, // end (@cond)
+            0x41, 0x00, // i32.const 0
+            0x0c, 0x00, // br 0 (@inner_eu)
+            0x0b, // end (@inner_eu)
+            // `!void` error-forwarding identity tail:
+            0x21, 0x02, // local.set 2
+            0x02, 0x40, // block
+            0x20, 0x02, // local.get 2
+            0x45, // i32.eqz
+            0x0d, 0x00, // br_if 0
+            0x20, 0x02, // local.get 2
+            0x0c, 0x01, // br 1 (@outer)
+            0x0b, // end
+            0x41, 0x00, // i32.const 0
+            0x0c, 0x00, // br 0 (@outer)
+            0x0b, // end (@outer)
+            // Use local 2 in a loop afterwards so local 2 is genuinely live later:
+            0x21, 0x02, // local.set 2
+            0x03, 0x40, // loop
+            0x20, 0x02, // local.get 2
+            0x41, 0x01, 0x6a, // + 1
+            0x22, 0x02, // local.tee 2
+            0x20, 0x01, 0x49, // < p1
+            0x0d, 0x00, // br_if 0
+            0x0b, // end loop
+            0x20, 0x02, // local.get 2
+            0x0b, // end
+        };
+        var f: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &code };
+        try f.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f);
+        try mod.exports.append(allocator, .{ .name = "liveness_test", .kind = .func, .var_ = .{ .index = 0 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // `i32.ge_u` (0x4f) + `local.tee 2` + `i32.eqz` (0x45) must have folded to `i32.lt_u` (0x49),
+        // and the identity `!void` error-forwarding block must be gone (no `0x45` remaining!).
+        const opt_bytes = opt_mod.funcs.items[0].code_bytes;
+        var has_ge_u = false;
+        var has_eqz = false;
+        var lt_u_cnt: usize = 0;
+        var p: usize = 0;
+        while (p < opt_bytes.len) {
+            const dec = try instr.decode(opt_bytes, &p);
+            if (dec.prefix == 0 and dec.code == 0x4f) has_ge_u = true;
+            if (dec.prefix == 0 and dec.code == 0x45) has_eqz = true;
+            if (dec.prefix == 0 and dec.code == 0x49) lt_u_cnt += 1;
+            try instr.skipImmediates(dec.shape, opt_bytes, &p);
+        }
+        try testing.expect(!has_ge_u);
+        try testing.expect(!has_eqz);
+        try testing.expectEqual(@as(usize, 2), lt_u_cnt);
+    }
 }

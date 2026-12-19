@@ -2769,3 +2769,136 @@ test "wasm inline byteSwap across signed/unsigned widths and SIMD vector select"
     );
     try expect(clamped[0] == 0.0 and clamped[1] == 0.5 and clamped[2] == 4.0 and clamped[3] == 10.0);
 }
+
+test "wasm switch-loop split error unions, deferred union stores, and cold-call copy isolation (#245)" {
+    if (builtin.zig_backend == .stage2_c) return error.SkipZigTest;
+
+    const S = struct {
+        const Val = union(enum) {
+            i32: i32,
+            i64: i64,
+            f64: f64,
+            wide: [4]u64,
+        };
+
+        var global_env_ptr: *Vm = undefined;
+
+        const Vm = struct {
+            stack: []Val,
+            sp: u32,
+            depth: u32,
+
+            inline fn push(self: *Vm, v: Val) !void {
+                if (self.sp >= self.stack.len) return error.StackOverflow;
+                self.stack[self.sp] = v;
+                self.sp += 1;
+            }
+
+            inline fn pop(self: *Vm) !Val {
+                if (self.sp == 0) return error.StackUnderflow;
+                self.sp -= 1;
+                return self.stack[self.sp];
+            }
+
+            inline fn pushI32(self: *Vm, x: i32) !void {
+                try self.push(.{ .i32 = x });
+            }
+
+            inline fn pushI64(self: *Vm, x: i64) !void {
+                try self.push(.{ .i64 = x });
+            }
+
+            inline fn popI32(self: *Vm) !i32 {
+                const v = try self.pop();
+                if (v == .i32) return v.i32;
+                return popI32SlowAndMutate(v);
+            }
+
+            inline fn popI64(self: *Vm) !i64 {
+                const v = try self.pop();
+                if (v == .i64) return v.i64;
+                return popI64SlowAndMutate(v);
+            }
+
+            noinline fn popI32SlowAndMutate(v: Val) i32 {
+                // Overwrite the popped stack slot in global memory to verify
+                // cold-call copy materialization gave us an isolated by-value copy.
+                global_env_ptr.stack[global_env_ptr.sp] = .{ .wide = .{ 0xdead, 0xbeef, 0xcafe, 0xbabe } };
+                return switch (v) {
+                    .i32 => |x| x,
+                    .i64 => |x| @truncate(x),
+                    .f64 => |x| @intFromFloat(x),
+                    .wide => |w| @truncate(@as(i64, @bitCast(w[0] +% w[3]))),
+                };
+            }
+
+            noinline fn popI64SlowAndMutate(v: Val) i64 {
+                global_env_ptr.stack[global_env_ptr.sp] = .{ .wide = .{ 1, 2, 3, 4 } };
+                return switch (v) {
+                    .i32 => |x| x,
+                    .i64 => |x| x,
+                    .f64 => |x| @intFromFloat(x),
+                    .wide => |w| @bitCast(w[0] +% w[2]),
+                };
+            }
+        };
+
+        const ExecErr = error{ StackOverflow, StackUnderflow, BadOp, Trap };
+
+        noinline fn runOps(vm: *Vm, ops: []const u8) ExecErr!i64 {
+            const saved_depth = vm.depth;
+            vm.depth += 1;
+            defer vm.depth = saved_depth;
+
+            for (ops) |op| {
+                switch (op) {
+                    0 => try vm.pushI32(10),
+                    1 => try vm.pushI32(3),
+                    2 => {
+                        const b = try vm.popI32();
+                        const a = try vm.popI32();
+                        try vm.pushI32(a ^ b);
+                    },
+                    3 => {
+                        const b = try vm.popI32();
+                        const a = try vm.popI32();
+                        try vm.pushI32(a +% b);
+                    },
+                    4 => try vm.push(.{ .wide = .{ 100, 200, 300, 400 } }),
+                    5 => {
+                        const x = try vm.popI32(); // hits cold slow path on .wide
+                        try vm.pushI64(@as(i64, x) * 2);
+                    },
+                    6 => {
+                        const b = try vm.popI64();
+                        const a = try vm.popI64();
+                        try vm.pushI64(a +% b);
+                    },
+                    7 => return error.Trap,
+                    else => return error.BadOp,
+                }
+            }
+            return try vm.popI64();
+        }
+    };
+
+    var storage: [4]S.Val = undefined;
+    var vm: S.Vm = .{ .stack = &storage, .sp = 0, .depth = 7 };
+    S.global_env_ptr = &vm;
+
+    // 10, 3 -> xor (9) -> wide(100..400) -> popI32Slow (500) -> pushI64(1000) -> popI64(1000) + popI64Slow(9) = 1009
+    const res = try S.runOps(&vm, &.{ 0, 1, 2, 4, 5, 6 });
+    try expect(res == 1009);
+    try expect(vm.depth == 7);
+
+    // Error paths preserve defer restoration and return exact errors
+    try std.testing.expectError(error.StackUnderflow, S.runOps(&vm, &.{2}));
+    try expect(vm.depth == 7);
+    try std.testing.expectError(error.Trap, S.runOps(&vm, &.{ 0, 7 }));
+    try expect(vm.depth == 7);
+    try std.testing.expectError(error.BadOp, S.runOps(&vm, &.{99}));
+    try expect(vm.depth == 7);
+    vm.sp = 0;
+    try std.testing.expectError(error.StackOverflow, S.runOps(&vm, &.{ 0, 0, 0, 0, 0 }));
+    try expect(vm.depth == 7);
+}
