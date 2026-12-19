@@ -598,6 +598,7 @@ fn Pass(comptime Inst: type) type {
             start_idx: usize,
             local: u32,
             ignore_get_idx: ?usize,
+            local_read_counts: []const u32,
         ) bool {
             var j: usize = start_idx;
             while (j < insts.len) : (j += 1) {
@@ -610,11 +611,12 @@ fn Pass(comptime Inst: type) type {
                     },
                     .@"return", .return_call_nav, .return_call_indirect, .@"unreachable" => return false,
                     .block, .loop, .end, .br, .br_if, .br_table => {
-                        for (insts, 0..) |other, k| {
-                            if (ignore_get_idx != null and k == ignore_get_idx.?) continue;
-                            if (other.tag == .local_get and other.data.local == local) return true;
-                        }
-                        return false;
+                        const total_reads: u32 = if (local < local_read_counts.len) local_read_counts[local] else 0;
+                        const ignored: u32 = if (ignore_get_idx) |ig|
+                            @intFromBool(insts[ig].tag == .local_get and insts[ig].data.local == local)
+                        else
+                            0;
+                        return total_reads > ignored;
                     },
                     else => {},
                 }
@@ -664,27 +666,38 @@ fn Pass(comptime Inst: type) type {
             }
         }
 
-        fn invalidateLocal(known_locals: *std.AutoArrayHashMapUnmanaged(u32, Inst), local: u32) void {
-            _ = known_locals.swapRemove(local);
+        fn invalidateLocal(
+            known_locals: *std.AutoArrayHashMapUnmanaged(u32, Inst),
+            alias_count: *usize,
+            local: u32,
+        ) void {
+            if (known_locals.count() == 0) return;
+            if (known_locals.fetchSwapRemove(local)) |removed| {
+                if (removed.value.tag == .local_get) alias_count.* -= 1;
+            }
+            if (alias_count.* == 0) return;
             var idx: usize = known_locals.count();
             while (idx > 0) {
                 idx -= 1;
                 const val = known_locals.values()[idx];
                 if (val.tag == .local_get and val.data.local == local) {
                     known_locals.swapRemoveAt(idx);
+                    alias_count.* -= 1;
+                    if (alias_count.* == 0) break;
                 }
             }
         }
 
         fn invalidateModifiedLocalsInSpan(
             known_locals: *std.AutoArrayHashMapUnmanaged(u32, Inst),
+            alias_count: *usize,
             span: []const Inst,
         ) void {
             if (known_locals.count() == 0) return;
             for (span) |inst| {
                 switch (inst.tag) {
                     .local_set, .local_tee => {
-                        invalidateLocal(known_locals, inst.data.local);
+                        invalidateLocal(known_locals, alias_count, inst.data.local);
                         if (known_locals.count() == 0) return;
                     },
                     else => {},
@@ -692,20 +705,38 @@ fn Pass(comptime Inst: type) type {
             }
         }
 
+        fn putKnownLocal(
+            gpa: Allocator,
+            known_locals: *std.AutoArrayHashMapUnmanaged(u32, Inst),
+            alias_count: *usize,
+            local: u32,
+            val: Inst,
+        ) Allocator.Error!void {
+            const gop = try known_locals.getOrPut(gpa, local);
+            if (gop.found_existing and gop.value_ptr.*.tag == .local_get) {
+                alias_count.* -= 1;
+            }
+            gop.value_ptr.* = val;
+            if (val.tag == .local_get) {
+                alias_count.* += 1;
+            }
+        }
+
         fn recordLocalSet(
             gpa: Allocator,
             known_locals: *std.AutoArrayHashMapUnmanaged(u32, Inst),
+            alias_count: *usize,
             local: u32,
             prev_inst: ?Inst,
         ) Allocator.Error!void {
-            invalidateLocal(known_locals, local);
+            invalidateLocal(known_locals, alias_count, local);
             const prev = prev_inst orelse return;
             if (isConstTag(prev.tag) and prev.tag != .error_name_table_ref) {
-                try known_locals.put(gpa, local, prev);
+                try putKnownLocal(gpa, known_locals, alias_count, local, prev);
             } else if (prev.tag == .local_get) {
                 const resolved = if (known_locals.get(prev.data.local)) |known| known else prev;
                 if (!(resolved.tag == .local_get and resolved.data.local == local)) {
-                    try known_locals.put(gpa, local, resolved);
+                    try putKnownLocal(gpa, known_locals, alias_count, local, resolved);
                 }
             } else if (prev.tag == .local_tee) {
                 const tee_local = prev.data.local;
@@ -714,14 +745,32 @@ fn Pass(comptime Inst: type) type {
                 else
                     Inst{ .tag = .local_get, .data = .{ .local = tee_local } };
                 if (!(resolved.tag == .local_get and resolved.data.local == local)) {
-                    try known_locals.put(gpa, local, resolved);
+                    try putKnownLocal(gpa, known_locals, alias_count, local, resolved);
                 }
             }
         }
 
+        fn computeMatchingEnds(gpa: Allocator, insts: []const Inst) Allocator.Error![]u32 {
+            const ends = try gpa.alloc(u32, insts.len);
+            @memset(ends, std.math.maxInt(u32));
+            var stack: std.ArrayList(u32) = .empty;
+            defer stack.deinit(gpa);
+            for (insts, 0..) |inst, idx| {
+                switch (inst.tag) {
+                    .block, .loop => try stack.append(gpa, @intCast(idx)),
+                    .end => if (stack.pop()) |start_idx| {
+                        ends[start_idx] = @intCast(idx);
+                    },
+                    else => {},
+                }
+            }
+            return ends;
+        }
+
         const ScopeFrame = struct {
-            start_idx: usize,
+            entry_seq: u32,
             entry_known: std.AutoArrayHashMapUnmanaged(u32, Inst),
+            entry_alias_count: usize,
         };
 
         fn simplifyLocals(
@@ -733,8 +782,37 @@ fn Pass(comptime Inst: type) type {
             out.clearRetainingCapacity();
             try out.ensureTotalCapacity(gpa, insts.len);
 
+            const matching_ends = try computeMatchingEnds(gpa, insts);
+            defer gpa.free(matching_ends);
+
+            var max_local: usize = 0;
+            var has_any_local = false;
+            for (insts) |inst| {
+                switch (inst.tag) {
+                    .local_get, .local_set, .local_tee => {
+                        has_any_local = true;
+                        if (inst.data.local > max_local) max_local = inst.data.local;
+                    },
+                    else => {},
+                }
+            }
+            const local_read_counts: []u32 = if (has_any_local) try gpa.alloc(u32, max_local + 1) else &.{};
+            defer if (has_any_local) gpa.free(local_read_counts);
+            const local_last_mod: []u32 = if (has_any_local) try gpa.alloc(u32, max_local + 1) else &.{};
+            defer if (has_any_local) gpa.free(local_last_mod);
+            if (has_any_local) {
+                @memset(local_read_counts, 0);
+                @memset(local_last_mod, 0);
+                for (insts) |inst| {
+                    if (inst.tag == .local_get) {
+                        local_read_counts[inst.data.local] += 1;
+                    }
+                }
+            }
+
             var known_locals: std.AutoArrayHashMapUnmanaged(u32, Inst) = .empty;
             defer known_locals.deinit(gpa);
+            var alias_count: usize = 0;
 
             var f16_ext_locals: std.AutoArrayHashMapUnmanaged(u32, u32) = .empty;
             defer f16_ext_locals.deinit(gpa);
@@ -747,42 +825,52 @@ fn Pass(comptime Inst: type) type {
                 scope_stack.deinit(gpa);
             }
 
+            var mod_seq: u32 = 0;
             var changed = false;
             var i: usize = 0;
             while (i < insts.len) {
                 const inst = insts[i];
+                if (inst.tag == .local_set or inst.tag == .local_tee) {
+                    mod_seq += 1;
+                    local_last_mod[inst.data.local] = mod_seq;
+                }
                 switch (inst.tag) {
                     .loop => {
                         f16_ext_locals.clearRetainingCapacity();
-                        if (findMatchingEnd(insts, i)) |end_idx| {
-                            invalidateModifiedLocalsInSpan(&known_locals, insts[i + 1 .. end_idx]);
-                            const cloned = try known_locals.clone(gpa);
+                        const end_idx = matching_ends[i];
+                        if (end_idx != std.math.maxInt(u32)) {
+                            invalidateModifiedLocalsInSpan(&known_locals, &alias_count, insts[i + 1 .. end_idx]);
+                            const cloned = if (known_locals.count() > 0) try known_locals.clone(gpa) else std.AutoArrayHashMapUnmanaged(u32, Inst).empty;
                             errdefer {
                                 var c = cloned;
                                 c.deinit(gpa);
                             }
                             try scope_stack.append(gpa, .{
-                                .start_idx = i,
+                                .entry_seq = mod_seq,
                                 .entry_known = cloned,
+                                .entry_alias_count = alias_count,
                             });
                         } else {
                             known_locals.clearRetainingCapacity();
+                            alias_count = 0;
                         }
                     },
                     .block => {
                         f16_ext_locals.clearRetainingCapacity();
-                        if (findMatchingEnd(insts, i) != null) {
-                            const cloned = try known_locals.clone(gpa);
+                        if (matching_ends[i] != std.math.maxInt(u32)) {
+                            const cloned = if (known_locals.count() > 0) try known_locals.clone(gpa) else std.AutoArrayHashMapUnmanaged(u32, Inst).empty;
                             errdefer {
                                 var c = cloned;
                                 c.deinit(gpa);
                             }
                             try scope_stack.append(gpa, .{
-                                .start_idx = i,
+                                .entry_seq = mod_seq,
                                 .entry_known = cloned,
+                                .entry_alias_count = alias_count,
                             });
                         } else {
                             known_locals.clearRetainingCapacity();
+                            alias_count = 0;
                         }
                     },
                     .br_if => {},
@@ -794,23 +882,32 @@ fn Pass(comptime Inst: type) type {
                     .@"unreachable",
                     => {
                         known_locals.clearRetainingCapacity();
+                        alias_count = 0;
                         f16_ext_locals.clearRetainingCapacity();
                     },
                     .end => {
                         f16_ext_locals.clearRetainingCapacity();
-                        if (scope_stack.pop()) |frame_val| {
-                            var frame = frame_val;
-                            defer frame.entry_known.deinit(gpa);
-                            known_locals.clearRetainingCapacity();
-                            const keys = frame.entry_known.keys();
-                            const vals = frame.entry_known.values();
-                            try known_locals.ensureTotalCapacity(gpa, keys.len);
-                            for (keys, vals) |k_local, v_inst| {
-                                known_locals.putAssumeCapacity(k_local, v_inst);
+                        if (scope_stack.pop()) |frame| {
+                            known_locals.deinit(gpa);
+                            known_locals = frame.entry_known;
+                            alias_count = frame.entry_alias_count;
+                            if (known_locals.count() > 0 and mod_seq > frame.entry_seq) {
+                                var idx: usize = known_locals.count();
+                                while (idx > 0) {
+                                    idx -= 1;
+                                    const k = known_locals.keys()[idx];
+                                    const v = known_locals.values()[idx];
+                                    const k_mod = local_last_mod[k] > frame.entry_seq;
+                                    const v_mod = v.tag == .local_get and local_last_mod[v.data.local] > frame.entry_seq;
+                                    if (k_mod or v_mod) {
+                                        if (v.tag == .local_get) alias_count -= 1;
+                                        known_locals.swapRemoveAt(idx);
+                                    }
+                                }
                             }
-                            invalidateModifiedLocalsInSpan(&known_locals, insts[frame.start_idx + 1 .. i]);
                         } else {
                             known_locals.clearRetainingCapacity();
+                            alias_count = 0;
                         }
                     },
                     else => {},
@@ -876,30 +973,32 @@ fn Pass(comptime Inst: type) type {
                         inst.data.local == insts[k].data.local)
                     {
                         const local = inst.data.local;
-                        const keep_set = isLocalReadBeforeOverwriteOrExit(insts, k + 1, local, k) or
+                        const keep_set = isLocalReadBeforeOverwriteOrExit(insts, k + 1, local, k, local_read_counts) or
                             (prev_is_ext_of_src != null and isF16ExtReadBeforeOverwriteOrExit(insts, k + 1, prev_is_ext_of_src.?));
                         if (crossed_block) {
                             const const_inst = out.pop().?;
                             if (keep_set) {
-                                try recordLocalSet(gpa, &known_locals, local, const_inst);
+                                try recordLocalSet(gpa, &known_locals, &alias_count, local, const_inst);
                             } else {
-                                invalidateLocal(&known_locals, local);
+                                invalidateLocal(&known_locals, &alias_count, local);
                             }
                             for (i + 1..k) |inter_idx| {
                                 const inter_inst = insts[inter_idx];
                                 if (inter_inst.tag == .block) {
-                                    if (findMatchingEnd(insts, inter_idx) != null) {
-                                        const cloned = try known_locals.clone(gpa);
+                                    if (matching_ends[inter_idx] != std.math.maxInt(u32)) {
+                                        const cloned = if (known_locals.count() > 0) try known_locals.clone(gpa) else std.AutoArrayHashMapUnmanaged(u32, Inst).empty;
                                         errdefer {
                                             var c = cloned;
                                             c.deinit(gpa);
                                         }
                                         try scope_stack.append(gpa, .{
-                                            .start_idx = inter_idx,
+                                            .entry_seq = mod_seq,
                                             .entry_known = cloned,
+                                            .entry_alias_count = alias_count,
                                         });
                                     } else {
                                         known_locals.clearRetainingCapacity();
+                                        alias_count = 0;
                                     }
                                 }
                                 out.appendAssumeCapacity(inter_inst);
@@ -912,12 +1011,12 @@ fn Pass(comptime Inst: type) type {
                             const val_inst: ?Inst = if (out.items.len >= 1) out.items[out.items.len - 1] else null;
                             if (keep_set) {
                                 out.appendAssumeCapacity(.{ .tag = .local_tee, .data = .{ .local = local } });
-                                try recordLocalSet(gpa, &known_locals, local, val_inst);
+                                try recordLocalSet(gpa, &known_locals, &alias_count, local, val_inst);
                                 if (prev_is_ext_of_src) |src_l| {
                                     try f16_ext_locals.put(gpa, src_l, local);
                                 }
                             } else {
-                                invalidateLocal(&known_locals, local);
+                                invalidateLocal(&known_locals, &alias_count, local);
                             }
                             for (insts[i + 1 .. k]) |dbg_inst| {
                                 out.appendAssumeCapacity(dbg_inst);
@@ -942,7 +1041,7 @@ fn Pass(comptime Inst: type) type {
                         if (k2 < insts.len and
                             insts[k2].tag == .local_get and
                             insts[k2].data.local == inst.data.local and
-                            !isLocalReadBeforeOverwriteOrExit(insts, k2 + 1, inst.data.local, k2))
+                            !isLocalReadBeforeOverwriteOrExit(insts, k2 + 1, inst.data.local, k2, local_read_counts))
                         {
                             if (findPureValStartIndex(out.items, mir_extra)) |rhs_start| {
                                 const raw_x = insts[k];
@@ -963,7 +1062,7 @@ fn Pass(comptime Inst: type) type {
                                                     !isLocalModifiedInSpan(out.items[rhs_start..], ext_local))
                                                 {
                                                     try out.insert(gpa, rhs_start, .{ .tag = .local_get, .data = .{ .local = ext_local } });
-                                                    invalidateLocal(&known_locals, inst.data.local);
+                                                    invalidateLocal(&known_locals, &alias_count, inst.data.local);
                                                     for (insts[i + 1 .. k2]) |inter_inst| {
                                                         if (inter_inst.tag == .dbg_line) {
                                                             out.appendAssumeCapacity(inter_inst);
@@ -979,7 +1078,7 @@ fn Pass(comptime Inst: type) type {
                                     } else {
                                         try out.insert(gpa, rhs_start, x_inst);
                                     }
-                                    invalidateLocal(&known_locals, inst.data.local);
+                                    invalidateLocal(&known_locals, &alias_count, inst.data.local);
                                     for (insts[i + 1 .. k2]) |inter_inst| {
                                         if (inter_inst.tag == .dbg_line) {
                                             out.appendAssumeCapacity(inter_inst);
@@ -994,16 +1093,16 @@ fn Pass(comptime Inst: type) type {
                     }
                     if (out.items.len >= 1 and
                         isPureZeroPopTag(out.items[out.items.len - 1].tag) and
-                        !isLocalReadBeforeOverwriteOrExit(insts, i + 1, inst.data.local, null))
+                        !isLocalReadBeforeOverwriteOrExit(insts, i + 1, inst.data.local, null, local_read_counts))
                     {
                         _ = out.pop();
-                        invalidateLocal(&known_locals, inst.data.local);
+                        invalidateLocal(&known_locals, &alias_count, inst.data.local);
                         changed = true;
                         i += 1;
                         continue;
                     }
                     const prev_inst: ?Inst = if (out.items.len >= 1) out.items[out.items.len - 1] else null;
-                    try recordLocalSet(gpa, &known_locals, inst.data.local, prev_inst);
+                    try recordLocalSet(gpa, &known_locals, &alias_count, inst.data.local, prev_inst);
                     if (prev_is_ext_of_src) |src_l| {
                         try f16_ext_locals.put(gpa, src_l, inst.data.local);
                     }
@@ -1018,16 +1117,16 @@ fn Pass(comptime Inst: type) type {
                     else
                         null;
                     invalidateF16ExtLocal(&f16_ext_locals, local);
-                    const keep_tee = isLocalReadBeforeOverwriteOrExit(insts, i + 1, local, null) or
+                    const keep_tee = isLocalReadBeforeOverwriteOrExit(insts, i + 1, local, null, local_read_counts) or
                         (prev_is_ext_of_src != null and isF16ExtReadBeforeOverwriteOrExit(insts, i + 1, prev_is_ext_of_src.?));
                     if (!keep_tee) {
-                        invalidateLocal(&known_locals, local);
+                        invalidateLocal(&known_locals, &alias_count, local);
                         changed = true;
                         i += 1;
                         continue;
                     }
                     const prev_inst: ?Inst = if (out.items.len >= 1) out.items[out.items.len - 1] else null;
-                    try recordLocalSet(gpa, &known_locals, local, prev_inst);
+                    try recordLocalSet(gpa, &known_locals, &alias_count, local, prev_inst);
                     if (prev_is_ext_of_src) |src_l| {
                         try f16_ext_locals.put(gpa, src_l, local);
                     }
@@ -1207,12 +1306,16 @@ fn Pass(comptime Inst: type) type {
             var prefix_stmts: std.ArrayList(StmtSpan) = .empty;
             defer prefix_stmts.deinit(gpa);
 
+            const matching_ends = try computeMatchingEnds(gpa, insts);
+            defer gpa.free(matching_ends);
+
             var changed = false;
             var i: usize = 0;
             while (i < insts.len) {
                 const inst = insts[i];
                 if (inst.tag == .loop) {
-                    if (findMatchingEnd(insts, i)) |end_idx| {
+                    const end_idx = matching_ends[i];
+                    if (end_idx != std.math.maxInt(u32)) {
                         prefix_stmts.clearRetainingCapacity();
                         var cursor: usize = i + 1;
                         var any_hoisted = false;
@@ -4229,12 +4332,51 @@ fn Pass(comptime Inst: type) type {
             out.clearRetainingCapacity();
             try out.ensureTotalCapacity(gpa, insts.len);
 
+            const matching_ends = try gpa.alloc(u32, insts.len);
+            defer gpa.free(matching_ends);
+            @memset(matching_ends, std.math.maxInt(u32));
+
+            const has_br_to_self = try gpa.alloc(bool, insts.len);
+            defer gpa.free(has_br_to_self);
+            @memset(has_br_to_self, false);
+
+            {
+                var stack: std.ArrayList(u32) = .empty;
+                defer stack.deinit(gpa);
+                for (insts, 0..) |inst, idx| {
+                    switch (inst.tag) {
+                        .block, .loop => try stack.append(gpa, @intCast(idx)),
+                        .end => if (stack.pop()) |start_idx| {
+                            matching_ends[start_idx] = @intCast(idx);
+                        },
+                        .br, .br_if => {
+                            const d = inst.data.label;
+                            if (d < stack.items.len) {
+                                has_br_to_self[stack.items[stack.items.len - 1 - d]] = true;
+                            }
+                        },
+                        .br_table => {
+                            const payload = inst.data.payload;
+                            const table_len = mir_extra.items[payload];
+                            const targets = mir_extra.items[payload + 1 ..][0..table_len];
+                            for (targets) |d| {
+                                if (d < stack.items.len) {
+                                    has_br_to_self[stack.items[stack.items.len - 1 - d]] = true;
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            }
+
             var changed = false;
             var i: usize = 0;
             while (i < insts.len) {
                 const inst = insts[i];
                 if (inst.tag == .block) {
-                    if (findMatchingEnd(insts, i)) |end_idx| {
+                    const end_idx = matching_ends[i];
+                    if (end_idx != std.math.maxInt(u32)) {
                         const body = insts[i + 1 .. end_idx];
 
                         // Pattern 1: `block (.empty)` whose body is solely `br 0` (ignoring `.dbg_line`
@@ -4250,7 +4392,7 @@ fn Pass(comptime Inst: type) type {
                         }
 
                         // Pattern 2: `block` whose body has no branch targeting depth 0.
-                        if (!hasBranchToDepth(body, mir_extra.items, 0) and
+                        if (!has_br_to_self[i] and
                             (inst.data.block_type == .empty or !hasUnconditionalControlTransfer(body)))
                         {
                             const start_len = out.items.len;
@@ -4270,22 +4412,6 @@ fn Pass(comptime Inst: type) type {
             return changed;
         }
 
-        fn findMatchingEnd(insts: []const Inst, block_idx: usize) ?usize {
-            var depth: usize = 0;
-            var j: usize = block_idx + 1;
-            while (j < insts.len) : (j += 1) {
-                switch (insts[j].tag) {
-                    .block, .loop => depth += 1,
-                    .end => {
-                        if (depth == 0) return j;
-                        depth -= 1;
-                    },
-                    else => {},
-                }
-            }
-            return null;
-        }
-
         fn findSoleBr0(body: []const Inst) ?usize {
             var br_idx: ?usize = null;
             var idx: usize = 0;
@@ -4303,32 +4429,6 @@ fn Pass(comptime Inst: type) type {
                 }
             }
             return br_idx;
-        }
-
-        fn hasBranchToDepth(body: []const Inst, mir_extra: []const u32, initial_depth: u32) bool {
-            var depth: u32 = initial_depth;
-            for (body) |inst| {
-                switch (inst.tag) {
-                    .block, .loop => depth += 1,
-                    .end => {
-                        if (depth == initial_depth) return true;
-                        depth -= 1;
-                    },
-                    .br, .br_if => {
-                        if (inst.data.label == depth) return true;
-                    },
-                    .br_table => {
-                        const payload = inst.data.payload;
-                        const table_len = mir_extra[payload];
-                        const targets = mir_extra[payload + 1 ..][0..table_len];
-                        for (targets) |t| {
-                            if (t == depth) return true;
-                        }
-                    },
-                    else => {},
-                }
-            }
-            return false;
         }
 
         fn hasUnconditionalControlTransfer(body: []const Inst) bool {

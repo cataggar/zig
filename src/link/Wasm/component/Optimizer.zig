@@ -64,11 +64,13 @@ pub fn optimize(allocator: std.mem.Allocator, wasm_bytes: []const u8, options: O
     };
     errdefer allocator.free(out_bytes);
 
-    var out_mod = reader.readModule(allocator, out_bytes) catch |err| return switch (err) {
-        error.OutOfMemory => error.OutOfMemory,
-        else => error.InvalidOutput,
-    };
-    defer out_mod.deinit();
+    if (std.debug.runtime_safety) {
+        var out_mod = reader.readModule(allocator, out_bytes) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.InvalidOutput,
+        };
+        defer out_mod.deinit();
+    }
 
     return out_bytes;
 }
@@ -772,6 +774,41 @@ fn encodeInstrList(allocator: std.mem.Allocator, list: []const Instr, buf: *std.
     }
 }
 
+fn moduleIsMemory64(module: *const Mod.Module) bool {
+    for (module.imports.items) |imp| {
+        if (imp.kind == .memory) {
+            if (imp.memory) |m| return m.limits.is_64;
+        }
+    }
+    if (module.memories.items.len > 0) {
+        return module.memories.items[0].type.limits.is_64;
+    }
+    return false;
+}
+
+inline fn matchPtrConst(inst: Instr, is_64: bool) ?i64 {
+    return if (is_64)
+        (if (inst == .i64_const) inst.i64_const else null)
+    else
+        (if (inst == .i32_const) @as(i64, inst.i32_const) else null);
+}
+
+inline fn makePtrConst(val: i64, is_64: bool) Instr {
+    return if (is_64) .{ .i64_const = val } else .{ .i32_const = @intCast(val) };
+}
+
+inline fn ptrAddOp(is_64: bool) u8 {
+    return if (is_64) 0x7c else 0x6a;
+}
+
+inline fn ptrSubOp(is_64: bool) u8 {
+    return if (is_64) 0x7d else 0x6b;
+}
+
+inline fn maxMemArgOffset(is_64: bool) u64 {
+    return if (is_64) std.math.maxInt(u64) else std.math.maxInt(u32);
+}
+
 fn optimizeFuncBody(
     allocator: std.mem.Allocator,
     module: *const Mod.Module,
@@ -783,6 +820,7 @@ fn optimizeFuncBody(
     var arena_state = std.heap.ArenaAllocator.init(allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const is_64 = moduleIsMemory64(module);
 
     var pos: usize = 0;
     var root_list: InstrList = .empty;
@@ -793,17 +831,17 @@ fn optimizeFuncBody(
     var coalesced_once = false;
     for (0..max_pass_rounds) |_| {
         var changed = false;
-        if (eliminateLeafStackCopy(&root_list)) changed = true;
-        if (try forwardDeadStackCopyLoads(arena, &root_list)) changed = true;
-        if (try forwardAndEliminateMemoryOps(arena, &root_list)) changed = true;
-        if (try simplifyLocals(arena, &root_list, optimize_mode)) changed = true;
+        if (eliminateLeafStackCopy(&root_list, is_64)) changed = true;
+        if (try forwardDeadStackCopyLoads(arena, &root_list, is_64)) changed = true;
+        if (try forwardAndEliminateMemoryOps(allocator, arena, &root_list, is_64)) changed = true;
+        if (try simplifyLocals(allocator, arena, module, func, &root_list, optimize_mode)) changed = true;
         if (try foldConstants(arena, &root_list, optimize_mode)) changed = true;
-        if (try foldDerivedPtrOffsets(arena, module, func, &root_list, is_post_inline, &had_offset_fold)) {
+        if (try foldDerivedPtrOffsets(allocator, arena, module, func, &root_list, is_post_inline, is_64, &had_offset_fold)) {
             changed = true;
-            _ = try forwardDeadStackCopyLoads(arena, &root_list);
+            _ = try forwardDeadStackCopyLoads(arena, &root_list, is_64);
         }
-        if (try scalarizeShadowStackSlots(arena, module, func, &root_list, is_post_inline, had_offset_fold)) changed = true;
-        if (try hoistLoopInvariantCode(arena, module, func, &root_list, optimize_mode)) changed = true;
+        if (try scalarizeShadowStackSlots(arena, module, func, &root_list, is_post_inline, is_64, had_offset_fold)) changed = true;
+        if (try hoistLoopInvariantCode(arena, module, func, &root_list, optimize_mode, is_64)) changed = true;
         if (try simplifyControlFlow(arena, &root_list)) changed = true;
         if (eliminateDeadCode(&root_list)) changed = true;
         if (changed) {
@@ -811,7 +849,7 @@ fn optimizeFuncBody(
         } else {
             if (!coalesced_once) {
                 coalesced_once = true;
-                if (try coalesceConstantStores(arena, module, &root_list, is_post_inline, has_simd_cache)) continue;
+                if (try coalesceConstantStores(arena, module, &root_list, is_post_inline, is_64, has_simd_cache)) continue;
             }
             break;
         }
@@ -959,18 +997,20 @@ fn canEliminateLeafStackCopyInSlice(
     src_param: u32,
     copy_size: u64,
     allow_return: bool,
+    is_64: bool,
 ) bool {
+    const add_op = ptrAddOp(is_64);
     for (slice, 0..) |inst, idx| {
         switch (inst) {
             .block => |b| {
-                if (!canEliminateLeafStackCopyInSlice(b.body.items, tmp_local, src_param, copy_size, allow_return)) return false;
+                if (!canEliminateLeafStackCopyInSlice(b.body.items, tmp_local, src_param, copy_size, allow_return, is_64)) return false;
             },
             .loop => |l| {
-                if (!canEliminateLeafStackCopyInSlice(l.body.items, tmp_local, src_param, copy_size, allow_return)) return false;
+                if (!canEliminateLeafStackCopyInSlice(l.body.items, tmp_local, src_param, copy_size, allow_return, is_64)) return false;
             },
             .if_ => |i| {
-                if (!canEliminateLeafStackCopyInSlice(i.then_body.items, tmp_local, src_param, copy_size, allow_return)) return false;
-                if (i.has_else and !canEliminateLeafStackCopyInSlice(i.else_body.items, tmp_local, src_param, copy_size, allow_return)) return false;
+                if (!canEliminateLeafStackCopyInSlice(i.then_body.items, tmp_local, src_param, copy_size, allow_return, is_64)) return false;
+                if (i.has_else and !canEliminateLeafStackCopyInSlice(i.else_body.items, tmp_local, src_param, copy_size, allow_return, is_64)) return false;
             },
             .return_ => if (!allow_return) return false,
             .unreachable_, .call, .return_call, .return_call_indirect => return false,
@@ -982,12 +1022,15 @@ fn canEliminateLeafStackCopyInSlice(
                     }
                 }
                 if (idx + 3 < slice.len and
-                    slice[idx + 1] == .i32_const and slice[idx + 1].i32_const >= 0 and
-                    slice[idx + 2] == .numeric_op and slice[idx + 2].numeric_op == 0x6a)
+                    slice[idx + 2] == .numeric_op and slice[idx + 2].numeric_op == add_op)
                 {
-                    if (decodeLoadAccess(slice[idx + 3])) |access| {
-                        const add_off: u64 = @intCast(slice[idx + 1].i32_const);
-                        if (access.mem_idx == 0 and add_off + access.offset + access.size <= copy_size) continue;
+                    if (matchPtrConst(slice[idx + 1], is_64)) |off_c| {
+                        if (off_c >= 0) {
+                            if (decodeLoadAccess(slice[idx + 3])) |access| {
+                                const add_off: u64 = @intCast(off_c);
+                                if (access.mem_idx == 0 and add_off + access.offset + access.size <= copy_size) continue;
+                            }
+                        }
                     }
                 }
                 return false;
@@ -1032,23 +1075,26 @@ fn rewriteLocalGetInSlice(slice: []Instr, from_local: u32, to_local: u32) void {
     }
 }
 
-fn eliminateLeafStackCopy(root_list: *InstrList) bool {
+fn eliminateLeafStackCopy(root_list: *InstrList, is_64: bool) bool {
     const items = root_list.items;
     if (items.len < 8) return false;
 
+    const add_op = ptrAddOp(is_64);
+    const sub_op = ptrSubOp(is_64);
+
     // Match stage2_wasm leaf by-value aggregate copy prologue:
-    //   0: global.get _       (.raw { 0x23, 0x00 })
-    //   1: i32.const stack_sz (stack_sz > 0)
-    //   2: i32.sub            (.numeric_op 0x6b)
-    //   3: local.tee tmp      (.local_tee tmp_local)
+    //   0: global.get _          (.raw { 0x23, 0x00 })
+    //   1: i32/i64.const stack_sz (stack_sz > 0)
+    //   2: i32/i64.sub
+    //   3: local.tee tmp         (.local_tee tmp_local)
     //   [optional 4..6: global.set 0; local.get tmp]
-    //   local.get src         (.local_get src_param, src_param != tmp_local)
-    //   i32.const copy_sz     (0 < copy_sz <= stack_sz)
-    //   memory.copy 0 0       (.raw { 0xfc, 0x0a, 0x00, 0x00 })
+    //   local.get src            (.local_get src_param, src_param != tmp_local)
+    //   i32/i64.const copy_sz    (0 < copy_sz <= stack_sz)
+    //   memory.copy 0 0          (.raw { 0xfc, 0x0a, 0x00, 0x00 })
     if (items[0] != .raw or !std.mem.eql(u8, items[0].raw, &.{ 0x23, 0x00 })) return false;
-    if (items[1] != .i32_const or items[1].i32_const <= 0) return false;
-    const stack_size = items[1].i32_const;
-    if (items[2] != .numeric_op or items[2].numeric_op != 0x6b) return false;
+    const stack_size = matchPtrConst(items[1], is_64) orelse return false;
+    if (stack_size <= 0) return false;
+    if (items[2] != .numeric_op or items[2].numeric_op != sub_op) return false;
     if (items[3] != .local_tee) return false;
     const tmp_local = items[3].local_tee;
 
@@ -1066,8 +1112,7 @@ fn eliminateLeafStackCopy(root_list: *InstrList) bool {
     if (items[prologue_len - 3] != .local_get) return false;
     const src_param = items[prologue_len - 3].local_get;
     if (src_param == tmp_local) return false;
-    if (items[prologue_len - 2] != .i32_const) return false;
-    const copy_size = items[prologue_len - 2].i32_const;
+    const copy_size = matchPtrConst(items[prologue_len - 2], is_64) orelse return false;
     if (copy_size <= 0 or copy_size > stack_size) return false;
     if (items[prologue_len - 1] != .raw or !std.mem.eql(u8, items[prologue_len - 1].raw, &.{ 0xfc, 0x0a, 0x00, 0x00 })) return false;
 
@@ -1075,8 +1120,8 @@ fn eliminateLeafStackCopy(root_list: *InstrList) bool {
     const pre_ret_end = if (has_trailing_return) items.len - 1 else items.len;
     const has_epilogue = pre_ret_end >= prologue_len + 4 and
         items[pre_ret_end - 4] == .local_get and items[pre_ret_end - 4].local_get == tmp_local and
-        items[pre_ret_end - 3] == .i32_const and items[pre_ret_end - 3].i32_const == stack_size and
-        items[pre_ret_end - 2] == .numeric_op and items[pre_ret_end - 2].numeric_op == 0x6a and
+        (matchPtrConst(items[pre_ret_end - 3], is_64) orelse -1) == stack_size and
+        items[pre_ret_end - 2] == .numeric_op and items[pre_ret_end - 2].numeric_op == add_op and
         items[pre_ret_end - 1] == .raw and std.mem.eql(u8, items[pre_ret_end - 1].raw, &.{ 0x24, 0x00 });
 
     if (has_global_set_in_prologue and !has_epilogue) return false;
@@ -1090,6 +1135,7 @@ fn eliminateLeafStackCopy(root_list: *InstrList) bool {
         src_param,
         @intCast(copy_size),
         !has_epilogue,
+        is_64,
     )) return false;
 
     rewriteLocalGetInSlice(root_list.items[prologue_len..body_end], tmp_local, src_param);
@@ -1114,34 +1160,43 @@ const StackCopyCand = struct {
     copy_len: u64,
 };
 
-fn matchStackFrameCopyAt(slice: []const Instr, idx: usize, fp: u32) ?StackCopyCand {
+fn matchStackFrameCopyAt(slice: []const Instr, idx: usize, fp: u32, is_64: bool) ?StackCopyCand {
     if (idx >= slice.len or slice[idx] != .local_get or slice[idx].local_get != fp) return null;
 
-    // 1. `memory.copy` form: `local.get fp; [i32.const dst_off; i32.add;] local.get src; [i32.const src_off; i32.add;] i32.const len; memory.copy 0, 0`
+    const add_op = ptrAddOp(is_64);
+
+    // 1. `memory.copy` form: `local.get fp; [ptr_const dst_off; ptr_add;] local.get src; [ptr_const src_off; ptr_add;] ptr_const len; memory.copy 0, 0`
     blk: {
         var pos = idx + 1;
         var dst_offset: u64 = 0;
         if (pos + 1 < slice.len and
-            slice[pos] == .i32_const and slice[pos].i32_const >= 0 and
-            slice[pos + 1] == .numeric_op and slice[pos + 1].numeric_op == 0x6a)
+            slice[pos + 1] == .numeric_op and slice[pos + 1].numeric_op == add_op)
         {
-            dst_offset = @intCast(slice[pos].i32_const);
-            pos += 2;
+            if (matchPtrConst(slice[pos], is_64)) |off_c| {
+                if (off_c >= 0) {
+                    dst_offset = @intCast(off_c);
+                    pos += 2;
+                }
+            }
         }
         if (pos >= slice.len or slice[pos] != .local_get) break :blk;
         const src_local = slice[pos].local_get;
         pos += 1;
         var src_offset: u64 = 0;
         if (pos + 1 < slice.len and
-            slice[pos] == .i32_const and slice[pos].i32_const >= 0 and
-            slice[pos + 1] == .numeric_op and slice[pos + 1].numeric_op == 0x6a)
+            slice[pos + 1] == .numeric_op and slice[pos + 1].numeric_op == add_op)
         {
-            src_offset = @intCast(slice[pos].i32_const);
-            pos += 2;
+            if (matchPtrConst(slice[pos], is_64)) |off_c| {
+                if (off_c >= 0) {
+                    src_offset = @intCast(off_c);
+                    pos += 2;
+                }
+            }
         }
         if (pos + 1 >= slice.len) break :blk;
-        if (slice[pos] != .i32_const or slice[pos].i32_const <= 0) break :blk;
-        const copy_len: u64 = @intCast(slice[pos].i32_const);
+        const len_c = matchPtrConst(slice[pos], is_64) orelse break :blk;
+        if (len_c <= 0) break :blk;
+        const copy_len: u64 = @intCast(len_c);
         if (slice[pos + 1] != .raw or !std.mem.eql(u8, slice[pos + 1].raw, &.{ 0xfc, 0x0a, 0x00, 0x00 })) break :blk;
         return .{
             .start_idx = idx,
@@ -1288,21 +1343,26 @@ fn matchStackFrameCopyAt(slice: []const Instr, idx: usize, fp: u32) ?StackCopyCa
     return null;
 }
 
-fn matchFpSrcCopyAt(slice: []const Instr, idx: usize, fp: u32) ?struct { end_idx: usize, src_offset: u64, copy_len: u64 } {
+fn matchFpSrcCopyAt(slice: []const Instr, idx: usize, fp: u32, is_64: bool) ?struct { end_idx: usize, src_offset: u64, copy_len: u64 } {
     var pos = idx;
     if (pos >= slice.len or slice[pos] != .local_get or slice[pos].local_get != fp) return null;
     pos += 1;
+    const add_op = ptrAddOp(is_64);
     var src_offset: u64 = 0;
     if (pos + 1 < slice.len and
-        slice[pos] == .i32_const and slice[pos].i32_const >= 0 and
-        slice[pos + 1] == .numeric_op and slice[pos + 1].numeric_op == 0x6a)
+        slice[pos + 1] == .numeric_op and slice[pos + 1].numeric_op == add_op)
     {
-        src_offset = @intCast(slice[pos].i32_const);
-        pos += 2;
+        if (matchPtrConst(slice[pos], is_64)) |off_c| {
+            if (off_c >= 0) {
+                src_offset = @intCast(off_c);
+                pos += 2;
+            }
+        }
     }
     if (pos + 1 >= slice.len) return null;
-    if (slice[pos] != .i32_const or slice[pos].i32_const <= 0) return null;
-    const copy_len: u64 = @intCast(slice[pos].i32_const);
+    const len_c = matchPtrConst(slice[pos], is_64) orelse return null;
+    if (len_c <= 0) return null;
+    const copy_len: u64 = @intCast(len_c);
     if (slice[pos + 1] != .raw or !std.mem.eql(u8, slice[pos + 1].raw, &.{ 0xfc, 0x0a, 0x00, 0x00 })) return null;
     return .{
         .end_idx = pos + 2,
@@ -1311,24 +1371,29 @@ fn matchFpSrcCopyAt(slice: []const Instr, idx: usize, fp: u32) ?struct { end_idx
     };
 }
 
-fn matchFpFillAt(slice: []const Instr, idx: usize, fp: u32) ?struct { end_idx: usize, dst_offset: u64, fill_len: u64 } {
+fn matchFpFillAt(slice: []const Instr, idx: usize, fp: u32, is_64: bool) ?struct { end_idx: usize, dst_offset: u64, fill_len: u64 } {
     var pos = idx;
     if (pos >= slice.len or slice[pos] != .local_get or slice[pos].local_get != fp) return null;
     pos += 1;
+    const add_op = ptrAddOp(is_64);
     var dst_offset: u64 = 0;
     if (pos + 1 < slice.len and
-        slice[pos] == .i32_const and slice[pos].i32_const >= 0 and
-        slice[pos + 1] == .numeric_op and slice[pos + 1].numeric_op == 0x6a)
+        slice[pos + 1] == .numeric_op and slice[pos + 1].numeric_op == add_op)
     {
-        dst_offset = @intCast(slice[pos].i32_const);
-        pos += 2;
+        if (matchPtrConst(slice[pos], is_64)) |off_c| {
+            if (off_c >= 0) {
+                dst_offset = @intCast(off_c);
+                pos += 2;
+            }
+        }
     }
     if (pos >= slice.len or !isPureZeroPopInstr(slice[pos])) return null;
     if (slice[pos] == .local_get and slice[pos].local_get == fp) return null;
     pos += 1;
     if (pos + 1 >= slice.len) return null;
-    if (slice[pos] != .i32_const or slice[pos].i32_const <= 0) return null;
-    const fill_len: u64 = @intCast(slice[pos].i32_const);
+    const len_c = matchPtrConst(slice[pos], is_64) orelse return null;
+    if (len_c <= 0) return null;
+    const fill_len: u64 = @intCast(len_c);
     if (slice[pos + 1] != .raw or !std.mem.eql(u8, slice[pos + 1].raw, &.{ 0xfc, 0x0b, 0x00 })) return null;
     return .{
         .end_idx = pos + 2,
@@ -1352,8 +1417,11 @@ fn verifyDisjointFpUsesInSlice(
     skip_end: ?usize,
     window_start: ?usize,
     window_end: ?usize,
+    is_64: bool,
 ) bool {
     const is_target = target_slice_ptr != null and slice.ptr == target_slice_ptr.?;
+    const add_op = ptrAddOp(is_64);
+    const sub_op = ptrSubOp(is_64);
     var i: usize = 0;
     while (i < slice.len) {
         if (is_target and skip_start != null and i >= skip_start.? and i < skip_end.?) {
@@ -1364,14 +1432,14 @@ fn verifyDisjointFpUsesInSlice(
         const inst = slice[i];
         switch (inst) {
             .block => |b| {
-                if (!verifyDisjointFpUsesInSlice(b.body.items, fp, sp_save, slot_start, slot_len, target_slice_ptr, skip_start, skip_end, window_start, window_end)) return false;
+                if (!verifyDisjointFpUsesInSlice(b.body.items, fp, sp_save, slot_start, slot_len, target_slice_ptr, skip_start, skip_end, window_start, window_end, is_64)) return false;
             },
             .loop => |l| {
-                if (!verifyDisjointFpUsesInSlice(l.body.items, fp, sp_save, slot_start, slot_len, target_slice_ptr, skip_start, skip_end, window_start, window_end)) return false;
+                if (!verifyDisjointFpUsesInSlice(l.body.items, fp, sp_save, slot_start, slot_len, target_slice_ptr, skip_start, skip_end, window_start, window_end, is_64)) return false;
             },
             .if_ => |if_inst| {
-                if (!verifyDisjointFpUsesInSlice(if_inst.then_body.items, fp, sp_save, slot_start, slot_len, target_slice_ptr, skip_start, skip_end, window_start, window_end)) return false;
-                if (if_inst.has_else and !verifyDisjointFpUsesInSlice(if_inst.else_body.items, fp, sp_save, slot_start, slot_len, target_slice_ptr, skip_start, skip_end, window_start, window_end)) return false;
+                if (!verifyDisjointFpUsesInSlice(if_inst.then_body.items, fp, sp_save, slot_start, slot_len, target_slice_ptr, skip_start, skip_end, window_start, window_end, is_64)) return false;
+                if (if_inst.has_else and !verifyDisjointFpUsesInSlice(if_inst.else_body.items, fp, sp_save, slot_start, slot_len, target_slice_ptr, skip_start, skip_end, window_start, window_end, is_64)) return false;
             },
             .local_set, .local_tee => |lidx| {
                 if (lidx == fp) return false;
@@ -1401,33 +1469,39 @@ fn verifyDisjointFpUsesInSlice(
                             return false;
                         }
                     }
-                    // 2. Offset load: `local.get fp; i32.const C; i32.add; <load>`
+                    // 2. Offset load: `local.get fp; ptr_const C; ptr_add; <load>`
                     if (i + 3 < slice.len and
-                        slice[i + 1] == .i32_const and slice[i + 1].i32_const >= 0 and
-                        slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == 0x6a)
+                        slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == add_op)
                     {
-                        if (decodeLoadAccess(slice[i + 3])) |access| {
-                            if (access.mem_idx != 0) return false;
-                            const total_off = @as(u64, @intCast(slice[i + 1].i32_const)) + access.offset;
-                            if (in_window and total_off >= slot_start and total_off + access.size <= slot_start + slot_len) {
-                                i += 4;
-                                continue;
+                        if (matchPtrConst(slice[i + 1], is_64)) |off_c| {
+                            if (off_c >= 0) {
+                                if (decodeLoadAccess(slice[i + 3])) |access| {
+                                    if (access.mem_idx != 0) return false;
+                                    const total_off = @as(u64, @intCast(off_c)) + access.offset;
+                                    if (in_window and total_off >= slot_start and total_off + access.size <= slot_start + slot_len) {
+                                        i += 4;
+                                        continue;
+                                    }
+                                    if (!rangesOverlap(total_off, access.size, slot_start, slot_len)) {
+                                        i += 4;
+                                        continue;
+                                    }
+                                    return false;
+                                }
                             }
-                            if (!rangesOverlap(total_off, access.size, slot_start, slot_len)) {
-                                i += 4;
-                                continue;
-                            }
-                            return false;
                         }
                     }
-                    // 2b. Indexed load in window: `local.get fp; [i32.const C; i32.add;] <index_expr>; i32.add; <load>`
+                    // 2b. Indexed load in window: `local.get fp; [ptr_const C; ptr_add;] <index_expr>; ptr_add; <load>`
                     if (in_window) {
-                        const has_const_base = i + 3 < slice.len and
-                            slice[i + 1] == .i32_const and slice[i + 1].i32_const >= 0 and
-                            slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == 0x6a;
-                        const base_off: u64 = if (has_const_base) @intCast(slice[i + 1].i32_const) else 0;
-                        const expr_start: usize = if (has_const_base) i + 3 else i + 1;
-                        if (findSingleValueIndexLoadIdx(slice, expr_start, fp)) |add_idx| {
+                        const base_off_opt: ?u64 = if (i + 3 < slice.len and
+                            slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == add_op)
+                        blk_bo: {
+                            const oc = matchPtrConst(slice[i + 1], is_64) orelse break :blk_bo null;
+                            break :blk_bo if (oc >= 0) @as(u64, @intCast(oc)) else null;
+                        } else null;
+                        const base_off: u64 = base_off_opt orelse 0;
+                        const expr_start: usize = if (base_off_opt != null) i + 3 else i + 1;
+                        if (findSingleValueIndexLoadIdx(slice, expr_start, fp, is_64)) |add_idx| {
                             if (add_idx + 1 < window_end.? and
                                 (sp_save == null or !sliceUsesLocalOrEarlyExit(slice[expr_start..add_idx], sp_save.?, null, false)))
                             {
@@ -1448,31 +1522,34 @@ fn verifyDisjointFpUsesInSlice(
                         const access = decodeStoreAccess(slice[store_idx]).?;
                         if (access.mem_idx == 0 and
                             !rangesOverlap(access.offset, access.size, slot_start, slot_len) and
-                            verifyDisjointFpUsesInSlice(slice[i + 1 .. store_idx], fp, sp_save, slot_start, slot_len, null, null, null, null, null))
+                            verifyDisjointFpUsesInSlice(slice[i + 1 .. store_idx], fp, sp_save, slot_start, slot_len, null, null, null, null, null, is_64))
                         {
                             i = store_idx + 1;
                             continue;
                         }
                     }
-                    // 4. Offset store: `local.get fp; i32.const C; i32.add; <val_expr>; <store>`
+                    // 4. Offset store: `local.get fp; ptr_const C; ptr_add; <val_expr>; <store>`
                     if (i + 3 < slice.len and
-                        slice[i + 1] == .i32_const and slice[i + 1].i32_const >= 0 and
-                        slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == 0x6a)
+                        slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == add_op)
                     {
-                        if (findSingleValueStoreIdx(slice, i + 3, fp)) |store_idx| {
-                            const access = decodeStoreAccess(slice[store_idx]).?;
-                            const total_off = @as(u64, @intCast(slice[i + 1].i32_const)) + access.offset;
-                            if (access.mem_idx == 0 and
-                                !rangesOverlap(total_off, access.size, slot_start, slot_len) and
-                                verifyDisjointFpUsesInSlice(slice[i + 3 .. store_idx], fp, sp_save, slot_start, slot_len, null, null, null, null, null))
-                            {
-                                i = store_idx + 1;
-                                continue;
+                        if (matchPtrConst(slice[i + 1], is_64)) |off_c| {
+                            if (off_c >= 0) {
+                                if (findSingleValueStoreIdx(slice, i + 3, fp)) |store_idx| {
+                                    const access = decodeStoreAccess(slice[store_idx]).?;
+                                    const total_off = @as(u64, @intCast(off_c)) + access.offset;
+                                    if (access.mem_idx == 0 and
+                                        !rangesOverlap(total_off, access.size, slot_start, slot_len) and
+                                        verifyDisjointFpUsesInSlice(slice[i + 3 .. store_idx], fp, sp_save, slot_start, slot_len, null, null, null, null, null, is_64))
+                                    {
+                                        i = store_idx + 1;
+                                        continue;
+                                    }
+                                }
                             }
                         }
                     }
                     // 5. Disjoint `memory.copy` / unrolled copy into `fp + D2`
-                    if (matchStackFrameCopyAt(slice, i, fp)) |other_copy| {
+                    if (matchStackFrameCopyAt(slice, i, fp, is_64)) |other_copy| {
                         if (!rangesOverlap(other_copy.dst_offset, other_copy.copy_len, slot_start, slot_len) and
                             (other_copy.src_local != fp or !rangesOverlap(other_copy.src_offset, other_copy.copy_len, slot_start, slot_len)) and
                             (sp_save == null or other_copy.src_local != sp_save.?))
@@ -1481,30 +1558,32 @@ fn verifyDisjointFpUsesInSlice(
                             continue;
                         }
                     }
-                    if (matchFpSrcCopyAt(slice, i, fp)) |src_copy| {
+                    if (matchFpSrcCopyAt(slice, i, fp, is_64)) |src_copy| {
                         if (!rangesOverlap(src_copy.src_offset, src_copy.copy_len, slot_start, slot_len)) {
                             i = src_copy.end_idx;
                             continue;
                         }
                     }
-                    if (matchFpFillAt(slice, i, fp)) |fill_cand| {
+                    if (matchFpFillAt(slice, i, fp, is_64)) |fill_cand| {
                         if (!rangesOverlap(fill_cand.dst_offset, fill_cand.fill_len, slot_start, slot_len)) {
                             i = fill_cand.end_idx;
                             continue;
                         }
                     }
-                    // 6. Disjoint address computation `local.get fp; i32.const C; i32.add` where `C >= slot_start + slot_len`
+                    // 6. Disjoint address computation `local.get fp; ptr_const C; ptr_add` where `C >= slot_start + slot_len`
                     if (i + 2 < slice.len and
-                        slice[i + 1] == .i32_const and slice[i + 1].i32_const >= 0 and
-                        slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == 0x6a and
-                        @as(u64, @intCast(slice[i + 1].i32_const)) >= slot_start + slot_len)
+                        slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == add_op)
                     {
-                        const has_backward_arith = (i + 3 < slice.len and slice[i + 3] == .numeric_op and slice[i + 3].numeric_op == 0x6b) or
-                            (i + 4 < slice.len and slice[i + 3] == .i32_const and slice[i + 3].i32_const < 0 and
-                                slice[i + 4] == .numeric_op and slice[i + 4].numeric_op == 0x6a);
-                        if (!has_backward_arith) {
-                            i += 3;
-                            continue;
+                        if (matchPtrConst(slice[i + 1], is_64)) |off_c| {
+                            if (off_c >= 0 and @as(u64, @intCast(off_c)) >= slot_start + slot_len) {
+                                const has_backward_arith = (i + 3 < slice.len and slice[i + 3] == .numeric_op and slice[i + 3].numeric_op == sub_op) or
+                                    (i + 4 < slice.len and (matchPtrConst(slice[i + 3], is_64) orelse 0) < 0 and
+                                        slice[i + 4] == .numeric_op and slice[i + 4].numeric_op == add_op);
+                                if (!has_backward_arith) {
+                                    i += 3;
+                                    continue;
+                                }
+                            }
                         }
                     }
                     return false;
@@ -1547,9 +1626,11 @@ const ShadowStackFrame = struct {
     has_trailing_return: bool,
 };
 
-fn detectShadowStackFrame(items: []const Instr) ?ShadowStackFrame {
+fn detectShadowStackFrame(items: []const Instr, is_64: bool) ?ShadowStackFrame {
     if (items.len < 6) return null;
 
+    const add_op = ptrAddOp(is_64);
+    const sub_op = ptrSubOp(is_64);
     const has_trailing_return = items[items.len - 1] == .return_;
     const pre_ret_end = if (has_trailing_return) items.len - 1 else items.len;
 
@@ -1563,58 +1644,66 @@ fn detectShadowStackFrame(items: []const Instr) ?ShadowStackFrame {
     var has_epilogue = false;
 
     if (pre_ret_end >= 9 and
-        items[1] == .i32_const and items[1].i32_const > 0 and
-        items[2] == .numeric_op and items[2].numeric_op == 0x6b and
+        items[2] == .numeric_op and items[2].numeric_op == sub_op and
         (items[3] == .local_tee or items[3] == .local_set) and
         items[4] == .raw and std.mem.eql(u8, items[4].raw, &.{ 0x24, 0x00 }))
     {
-        const cand_fp = if (items[3] == .local_tee) items[3].local_tee else items[3].local_set;
-        const cand_sz = items[1].i32_const;
-        if (items[pre_ret_end - 4] == .local_get and items[pre_ret_end - 4].local_get == cand_fp and
-            items[pre_ret_end - 3] == .i32_const and items[pre_ret_end - 3].i32_const == cand_sz and
-            items[pre_ret_end - 2] == .numeric_op and items[pre_ret_end - 2].numeric_op == 0x6a and
-            items[pre_ret_end - 1] == .raw and std.mem.eql(u8, items[pre_ret_end - 1].raw, &.{ 0x24, 0x00 }))
-        {
-            fp = cand_fp;
-            frame_size = @intCast(cand_sz);
-            body_start = 5;
-            body_end = pre_ret_end - 4;
-            has_epilogue = true;
+        if (matchPtrConst(items[1], is_64)) |cand_sz| {
+            if (cand_sz > 0) {
+                const cand_fp = if (items[3] == .local_tee) items[3].local_tee else items[3].local_set;
+                if (items[pre_ret_end - 4] == .local_get and items[pre_ret_end - 4].local_get == cand_fp and
+                    (matchPtrConst(items[pre_ret_end - 3], is_64) orelse -1) == cand_sz and
+                    items[pre_ret_end - 2] == .numeric_op and items[pre_ret_end - 2].numeric_op == add_op and
+                    items[pre_ret_end - 1] == .raw and std.mem.eql(u8, items[pre_ret_end - 1].raw, &.{ 0x24, 0x00 }))
+                {
+                    fp = cand_fp;
+                    frame_size = @intCast(cand_sz);
+                    body_start = 5;
+                    body_end = pre_ret_end - 4;
+                    has_epilogue = true;
+                }
+            }
         }
     }
 
     if (body_start == 0 and pre_ret_end >= 8 and
         items[1] == .local_tee and
-        items[2] == .i32_const and items[2].i32_const > 0 and
-        items[3] == .numeric_op and items[3].numeric_op == 0x6b and
+        items[3] == .numeric_op and items[3].numeric_op == sub_op and
         (items[4] == .local_tee or items[4] == .local_set) and
         items[5] == .raw and std.mem.eql(u8, items[5].raw, &.{ 0x24, 0x00 }))
     {
-        const cand_sp = items[1].local_tee;
-        const cand_fp = if (items[4] == .local_tee) items[4].local_tee else items[4].local_set;
-        if (cand_sp != cand_fp and
-            items[pre_ret_end - 2] == .local_get and items[pre_ret_end - 2].local_get == cand_sp and
-            items[pre_ret_end - 1] == .raw and std.mem.eql(u8, items[pre_ret_end - 1].raw, &.{ 0x24, 0x00 }))
-        {
-            fp = cand_fp;
-            sp_save = cand_sp;
-            frame_size = @intCast(items[2].i32_const);
-            body_start = 6;
-            body_end = pre_ret_end - 2;
-            has_epilogue = true;
+        if (matchPtrConst(items[2], is_64)) |cand_sz| {
+            if (cand_sz > 0) {
+                const cand_sp = items[1].local_tee;
+                const cand_fp = if (items[4] == .local_tee) items[4].local_tee else items[4].local_set;
+                if (cand_sp != cand_fp and
+                    items[pre_ret_end - 2] == .local_get and items[pre_ret_end - 2].local_get == cand_sp and
+                    items[pre_ret_end - 1] == .raw and std.mem.eql(u8, items[pre_ret_end - 1].raw, &.{ 0x24, 0x00 }))
+                {
+                    fp = cand_fp;
+                    sp_save = cand_sp;
+                    frame_size = @intCast(cand_sz);
+                    body_start = 6;
+                    body_end = pre_ret_end - 2;
+                    has_epilogue = true;
+                }
+            }
         }
     }
 
     if (body_start == 0 and pre_ret_end >= 5 and
-        items[1] == .i32_const and items[1].i32_const > 0 and
-        items[2] == .numeric_op and items[2].numeric_op == 0x6b and
+        items[2] == .numeric_op and items[2].numeric_op == sub_op and
         items[3] == .local_set)
     {
-        fp = items[3].local_set;
-        frame_size = @intCast(items[1].i32_const);
-        body_start = 4;
-        body_end = pre_ret_end;
-        has_epilogue = false;
+        if (matchPtrConst(items[1], is_64)) |cand_sz| {
+            if (cand_sz > 0) {
+                fp = items[3].local_set;
+                frame_size = @intCast(cand_sz);
+                body_start = 4;
+                body_end = pre_ret_end;
+                has_epilogue = false;
+            }
+        }
     }
 
     if (body_start == 0 or body_end < body_start) return null;
@@ -1636,14 +1725,16 @@ fn tryForwardDeadStackCopyInSlice(
     fp: u32,
     sp_save: ?u32,
     frame_size: u64,
+    is_64: bool,
 ) Error!bool {
     const body_slice = cur_list.items;
+    const add_op = ptrAddOp(is_64);
     var matched_cand: ?StackCopyCand = null;
     var matched_window_end: usize = 0;
 
     var scan_idx: usize = 0;
     while (scan_idx < body_slice.len) : (scan_idx += 1) {
-        const cand = matchStackFrameCopyAt(body_slice, scan_idx, fp) orelse continue;
+        const cand = matchStackFrameCopyAt(body_slice, scan_idx, fp, is_64) orelse continue;
         if (cand.dst_offset + cand.copy_len > frame_size) continue;
         if (sp_save != null and cand.src_local == sp_save.?) continue;
         if (cand.src_local == fp and rangesOverlap(cand.src_offset, cand.copy_len, cand.dst_offset, cand.copy_len)) continue;
@@ -1651,7 +1742,7 @@ fn tryForwardDeadStackCopyInSlice(
         // Find the straight-line window after `cand.end_idx` before any memory write, call, branch, or modification of `src_local`/`fp`.
         var win_end = cand.end_idx;
         while (win_end < body_slice.len) {
-            if (matchStackFrameCopyAt(body_slice, win_end, fp)) |other_copy| {
+            if (matchStackFrameCopyAt(body_slice, win_end, fp, is_64)) |other_copy| {
                 if (!rangesOverlap(other_copy.dst_offset, other_copy.copy_len, cand.dst_offset, cand.copy_len) and
                     (cand.src_local == fp and !rangesOverlap(other_copy.dst_offset, other_copy.copy_len, cand.src_offset, cand.copy_len)) and
                     other_copy.src_local != cand.src_local)
@@ -1701,24 +1792,24 @@ fn tryForwardDeadStackCopyInSlice(
                             }
                         }
                     }
-                    if (wi + 3 < win_end and
-                        body_slice[wi + 1] == .i32_const and body_slice[wi + 1].i32_const >= 0 and
-                        body_slice[wi + 2] == .numeric_op and body_slice[wi + 2].numeric_op == 0x6a)
-                    {
+                    const base_off_opt: ?u64 = if (wi + 3 < win_end and
+                        body_slice[wi + 2] == .numeric_op and body_slice[wi + 2].numeric_op == add_op)
+                    blk_bo: {
+                        const oc = matchPtrConst(body_slice[wi + 1], is_64) orelse break :blk_bo null;
+                        break :blk_bo if (oc >= 0) @as(u64, @intCast(oc)) else null;
+                    } else null;
+                    if (base_off_opt) |off_c| {
                         if (decodeLoadAccess(body_slice[wi + 3])) |access| {
-                            const total_off = @as(u64, @intCast(body_slice[wi + 1].i32_const)) + access.offset;
+                            const total_off = off_c + access.offset;
                             if (access.mem_idx == 0 and total_off >= cand.dst_offset and total_off + access.size <= cand.dst_offset + cand.copy_len) {
                                 has_load_in_win = true;
                                 break;
                             }
                         }
                     }
-                    const has_const_base = wi + 3 < win_end and
-                        body_slice[wi + 1] == .i32_const and body_slice[wi + 1].i32_const >= 0 and
-                        body_slice[wi + 2] == .numeric_op and body_slice[wi + 2].numeric_op == 0x6a;
-                    const base_off: u64 = if (has_const_base) @intCast(body_slice[wi + 1].i32_const) else 0;
-                    const expr_start: usize = if (has_const_base) wi + 3 else wi + 1;
-                    if (findSingleValueIndexLoadIdx(body_slice, expr_start, fp)) |add_idx| {
+                    const base_off: u64 = base_off_opt orelse 0;
+                    const expr_start: usize = if (base_off_opt != null) wi + 3 else wi + 1;
+                    if (findSingleValueIndexLoadIdx(body_slice, expr_start, fp, is_64)) |add_idx| {
                         if (add_idx + 1 < win_end) {
                             const access = decodeLoadAccess(body_slice[add_idx + 1]).?;
                             const total_base_off = base_off + access.offset;
@@ -1747,6 +1838,7 @@ fn tryForwardDeadStackCopyInSlice(
             cand.end_idx,
             cand.end_idx,
             win_end,
+            is_64,
         )) {
             matched_cand = cand;
             matched_window_end = win_end;
@@ -1781,12 +1873,15 @@ fn tryForwardDeadStackCopyInSlice(
                         }
                     }
                 }
-                if (bi + 3 < matched_window_end and
-                    body_slice[bi + 1] == .i32_const and body_slice[bi + 1].i32_const >= 0 and
-                    body_slice[bi + 2] == .numeric_op and body_slice[bi + 2].numeric_op == 0x6a)
-                {
+                const base_off_opt: ?u64 = if (bi + 3 < matched_window_end and
+                    body_slice[bi + 2] == .numeric_op and body_slice[bi + 2].numeric_op == add_op)
+                blk_bo: {
+                    const oc = matchPtrConst(body_slice[bi + 1], is_64) orelse break :blk_bo null;
+                    break :blk_bo if (oc >= 0) @as(u64, @intCast(oc)) else null;
+                } else null;
+                if (base_off_opt) |off_c| {
                     if (decodeLoadAccess(body_slice[bi + 3])) |access| {
-                        const total_off = @as(u64, @intCast(body_slice[bi + 1].i32_const)) + access.offset;
+                        const total_off = off_c + access.offset;
                         if (access.mem_idx == 0 and total_off >= cand.dst_offset and total_off + access.size <= cand.dst_offset + cand.copy_len) {
                             const rel_off = total_off - cand.dst_offset;
                             const new_off = cand.src_offset + rel_off;
@@ -1799,12 +1894,9 @@ fn tryForwardDeadStackCopyInSlice(
                         }
                     }
                 }
-                const has_const_base = bi + 3 < matched_window_end and
-                    body_slice[bi + 1] == .i32_const and body_slice[bi + 1].i32_const >= 0 and
-                    body_slice[bi + 2] == .numeric_op and body_slice[bi + 2].numeric_op == 0x6a;
-                const base_off: u64 = if (has_const_base) @intCast(body_slice[bi + 1].i32_const) else 0;
-                const expr_start: usize = if (has_const_base) bi + 3 else bi + 1;
-                if (findSingleValueIndexLoadIdx(body_slice, expr_start, fp)) |add_idx| {
+                const base_off: u64 = base_off_opt orelse 0;
+                const expr_start: usize = if (base_off_opt != null) bi + 3 else bi + 1;
+                if (findSingleValueIndexLoadIdx(body_slice, expr_start, fp, is_64)) |add_idx| {
                     if (add_idx + 1 < matched_window_end) {
                         const access = decodeLoadAccess(body_slice[add_idx + 1]).?;
                         const total_base_off = base_off + access.offset;
@@ -1813,13 +1905,14 @@ fn tryForwardDeadStackCopyInSlice(
                             base_off >= cand.dst_offset)
                         {
                             const new_ptr_off = cand.src_offset + (base_off - cand.dst_offset);
-                            if (new_ptr_off <= std.math.maxInt(i32)) {
+                            const max_ptr_imm: u64 = if (is_64) std.math.maxInt(i64) else std.math.maxInt(i32);
+                            if (new_ptr_off <= max_ptr_imm) {
                                 const shift_align: u32 = if (access.align_val == 0) 0 else @min(access.align_val, @ctz(cand.dst_offset | cand.src_offset | (@as(u64, 1) << @intCast(access.align_val))));
                                 const new_load = try encodeLoadInstr(arena, access, shift_align, access.offset);
                                 new_list.append(arena, .{ .local_get = cand.src_local }) catch return error.OutOfMemory;
                                 if (new_ptr_off > 0) {
-                                    new_list.append(arena, .{ .i32_const = @intCast(new_ptr_off) }) catch return error.OutOfMemory;
-                                    new_list.append(arena, .{ .numeric_op = 0x6a }) catch return error.OutOfMemory;
+                                    new_list.append(arena, makePtrConst(@intCast(new_ptr_off), is_64)) catch return error.OutOfMemory;
+                                    new_list.append(arena, .{ .numeric_op = add_op }) catch return error.OutOfMemory;
                                 }
                                 new_list.appendSlice(arena, body_slice[expr_start .. add_idx + 1]) catch return error.OutOfMemory;
                                 new_list.append(arena, new_load) catch return error.OutOfMemory;
@@ -1840,14 +1933,14 @@ fn tryForwardDeadStackCopyInSlice(
     for (cur_list.items) |*inst| {
         switch (inst.*) {
             .block => |*b| {
-                if (try tryForwardDeadStackCopyInSlice(arena, root_body, &b.body, fp, sp_save, frame_size)) return true;
+                if (try tryForwardDeadStackCopyInSlice(arena, root_body, &b.body, fp, sp_save, frame_size, is_64)) return true;
             },
             .loop => |*l| {
-                if (try tryForwardDeadStackCopyInSlice(arena, root_body, &l.body, fp, sp_save, frame_size)) return true;
+                if (try tryForwardDeadStackCopyInSlice(arena, root_body, &l.body, fp, sp_save, frame_size, is_64)) return true;
             },
             .if_ => |*if_inst| {
-                if (try tryForwardDeadStackCopyInSlice(arena, root_body, &if_inst.then_body, fp, sp_save, frame_size)) return true;
-                if (if_inst.has_else and try tryForwardDeadStackCopyInSlice(arena, root_body, &if_inst.else_body, fp, sp_save, frame_size)) return true;
+                if (try tryForwardDeadStackCopyInSlice(arena, root_body, &if_inst.then_body, fp, sp_save, frame_size, is_64)) return true;
+                if (if_inst.has_else and try tryForwardDeadStackCopyInSlice(arena, root_body, &if_inst.else_body, fp, sp_save, frame_size, is_64)) return true;
             },
             else => {},
         }
@@ -1855,9 +1948,9 @@ fn tryForwardDeadStackCopyInSlice(
     return false;
 }
 
-fn forwardDeadStackCopyLoads(arena: std.mem.Allocator, root_list: *InstrList) Error!bool {
+fn forwardDeadStackCopyLoads(arena: std.mem.Allocator, root_list: *InstrList, is_64: bool) Error!bool {
     const items = root_list.items;
-    const frame = detectShadowStackFrame(items) orelse return false;
+    const frame = detectShadowStackFrame(items, is_64) orelse return false;
     const fp = frame.fp;
     const sp_save = frame.sp_save;
     const frame_size = frame.frame_size;
@@ -1870,7 +1963,7 @@ fn forwardDeadStackCopyLoads(arena: std.mem.Allocator, root_list: *InstrList) Er
     body_list.appendSlice(arena, items[body_start..body_end]) catch return error.OutOfMemory;
 
     var any_changed = false;
-    while (try tryForwardDeadStackCopyInSlice(arena, body_list.items, &body_list, fp, sp_save, frame_size)) {
+    while (try tryForwardDeadStackCopyInSlice(arena, body_list.items, &body_list, fp, sp_save, frame_size, is_64)) {
         any_changed = true;
     }
     if (!any_changed) return false;
@@ -2027,12 +2120,14 @@ fn findSingleValueIndexLoadIdx(
     slice: []const Instr,
     val_start: usize,
     forbidden_local: ?u32,
+    is_64: bool,
 ) ?usize {
+    const add_op = ptrAddOp(is_64);
     var height: isize = 0;
     var idx = val_start;
     while (idx < slice.len) : (idx += 1) {
         if (height == 1 and idx + 1 < slice.len and
-            slice[idx] == .numeric_op and slice[idx].numeric_op == 0x6a)
+            slice[idx] == .numeric_op and slice[idx].numeric_op == add_op)
         {
             if (decodeLoadAccess(slice[idx + 1])) |access| {
                 if (access.mem_idx == 0 and (access.opcode != 0xfd or access.simd_sub <= 0x0a)) {
@@ -2089,17 +2184,72 @@ fn countLocalReadsInSlice(slice: []const Instr, read_counts: []u32) void {
     }
 }
 
-fn invalidateModifiedDerivedInSlice(slice: []const Instr, bindings: []?DerivedPtr) void {
+const DerivedUndo = struct {
+    local: u32,
+    prev: ?DerivedPtr,
+};
+
+fn setDerivedBinding(
+    gpa: std.mem.Allocator,
+    bindings: []?DerivedPtr,
+    active_bindings: *usize,
+    undo_log: ?*std.ArrayListUnmanaged(DerivedUndo),
+    local: u32,
+    new_val: ?DerivedPtr,
+) Error!void {
+    if (local >= bindings.len) return;
+    const old = bindings[local];
+    if (old == null and new_val == null) return;
+    if (undo_log) |ul| {
+        ul.append(gpa, .{ .local = local, .prev = old }) catch return error.OutOfMemory;
+    }
+    if (old == null and new_val != null) {
+        active_bindings.* += 1;
+    } else if (old != null and new_val == null) {
+        active_bindings.* -= 1;
+    }
+    bindings[local] = new_val;
+}
+
+fn unwindDerivedUndo(
+    bindings: []?DerivedPtr,
+    active_bindings: *usize,
+    undo_log: *std.ArrayListUnmanaged(DerivedUndo),
+    mark: usize,
+) void {
+    while (undo_log.items.len > mark) {
+        const entry = undo_log.pop().?;
+        const cur = bindings[entry.local];
+        if (cur == null and entry.prev != null) {
+            active_bindings.* += 1;
+        } else if (cur != null and entry.prev == null) {
+            active_bindings.* -= 1;
+        }
+        bindings[entry.local] = entry.prev;
+    }
+}
+
+fn invalidateModifiedDerivedInSlice(
+    gpa: std.mem.Allocator,
+    slice: []const Instr,
+    bindings: []?DerivedPtr,
+    active_bindings: *usize,
+    undo_log: ?*std.ArrayListUnmanaged(DerivedUndo),
+) Error!void {
+    if (active_bindings.* == 0) return;
     for (slice) |inst| {
+        if (active_bindings.* == 0) return;
         switch (inst) {
             .local_set, .local_tee => |x| {
-                if (x < bindings.len) bindings[x] = null;
+                if (x < bindings.len and bindings[x] != null) {
+                    try setDerivedBinding(gpa, bindings, active_bindings, undo_log, x, null);
+                }
             },
-            .block => |b| invalidateModifiedDerivedInSlice(b.body.items, bindings),
-            .loop => |l| invalidateModifiedDerivedInSlice(l.body.items, bindings),
+            .block => |b| try invalidateModifiedDerivedInSlice(gpa, b.body.items, bindings, active_bindings, undo_log),
+            .loop => |l| try invalidateModifiedDerivedInSlice(gpa, l.body.items, bindings, active_bindings, undo_log),
             .if_ => |if_inst| {
-                invalidateModifiedDerivedInSlice(if_inst.then_body.items, bindings);
-                if (if_inst.has_else) invalidateModifiedDerivedInSlice(if_inst.else_body.items, bindings);
+                try invalidateModifiedDerivedInSlice(gpa, if_inst.then_body.items, bindings, active_bindings, undo_log);
+                if (if_inst.has_else) try invalidateModifiedDerivedInSlice(gpa, if_inst.else_body.items, bindings, active_bindings, undo_log);
             },
             else => {},
         }
@@ -2111,29 +2261,32 @@ fn collectDerivedBasesInSlice(
     param_count: u32,
     write_counts: []const u32,
     derived_bases: []bool,
+    is_64: bool,
 ) void {
+    const add_op = ptrAddOp(is_64);
     for (slice, 0..) |inst, i| {
         switch (inst) {
             .local_set, .local_tee => |ptr| {
                 if (ptr >= param_count and i >= 3 and
                     slice[i - 3] == .local_get and
-                    slice[i - 2] == .i32_const and
-                    slice[i - 2].i32_const > 0 and
-                    slice[i - 2].i32_const <= 65536 and
                     slice[i - 1] == .numeric_op and
-                    slice[i - 1].numeric_op == 0x6a)
+                    slice[i - 1].numeric_op == add_op)
                 {
-                    const raw_base = slice[i - 3].local_get;
-                    if (raw_base != ptr and raw_base < write_counts.len and write_counts[raw_base] == 0) {
-                        derived_bases[raw_base] = true;
+                    if (matchPtrConst(slice[i - 2], is_64)) |off_c| {
+                        if (off_c > 0 and off_c <= 65536) {
+                            const raw_base = slice[i - 3].local_get;
+                            if (raw_base != ptr and raw_base < write_counts.len and write_counts[raw_base] == 0) {
+                                derived_bases[raw_base] = true;
+                            }
+                        }
                     }
                 }
             },
-            .block => |b| collectDerivedBasesInSlice(b.body.items, param_count, write_counts, derived_bases),
-            .loop => |l| collectDerivedBasesInSlice(l.body.items, param_count, write_counts, derived_bases),
+            .block => |b| collectDerivedBasesInSlice(b.body.items, param_count, write_counts, derived_bases, is_64),
+            .loop => |l| collectDerivedBasesInSlice(l.body.items, param_count, write_counts, derived_bases, is_64),
             .if_ => |if_inst| {
-                collectDerivedBasesInSlice(if_inst.then_body.items, param_count, write_counts, derived_bases);
-                if (if_inst.has_else) collectDerivedBasesInSlice(if_inst.else_body.items, param_count, write_counts, derived_bases);
+                collectDerivedBasesInSlice(if_inst.then_body.items, param_count, write_counts, derived_bases, is_64);
+                if (if_inst.has_else) collectDerivedBasesInSlice(if_inst.else_body.items, param_count, write_counts, derived_bases, is_64);
             },
             else => {},
         }
@@ -2141,6 +2294,7 @@ fn collectDerivedBasesInSlice(
 }
 
 fn bindDerivedPtrFromOut(
+    gpa: std.mem.Allocator,
     out_items: []const Instr,
     ptr: u32,
     from_set: bool,
@@ -2149,33 +2303,38 @@ fn bindDerivedPtrFromOut(
     sp_save: ?u32,
     write_counts: []const u32,
     bindings: []?DerivedPtr,
+    active_bindings: *usize,
+    undo_log: ?*std.ArrayListUnmanaged(DerivedUndo),
     derived_bases: []bool,
-) void {
+    is_64: bool,
+) Error!void {
     if (ptr >= bindings.len) return;
-    bindings[ptr] = null;
+    try setDerivedBinding(gpa, bindings, active_bindings, undo_log, ptr, null);
     if (ptr < param_count) return;
     if (fp != null and ptr == fp.?) return;
     if (sp_save != null and ptr == sp_save.?) return;
 
+    const add_op = ptrAddOp(is_64);
     if (out_items.len >= 3 and
         out_items[out_items.len - 3] == .local_get and
-        out_items[out_items.len - 2] == .i32_const and
-        out_items[out_items.len - 2].i32_const > 0 and
-        out_items[out_items.len - 2].i32_const <= 65536 and
         out_items[out_items.len - 1] == .numeric_op and
-        out_items[out_items.len - 1].numeric_op == 0x6a)
+        out_items[out_items.len - 1].numeric_op == add_op)
     {
-        const raw_base = out_items[out_items.len - 3].local_get;
-        const k: u32 = @intCast(out_items[out_items.len - 2].i32_const);
-        if (raw_base != ptr) {
-            if (raw_base < write_counts.len and write_counts[raw_base] == 0) {
-                bindings[ptr] = .{ .base = raw_base, .offset = k, .from_set = from_set, .in_current_slice = true };
-                derived_bases[raw_base] = true;
-            } else if (raw_base < bindings.len) {
-                if (bindings[raw_base]) |parent_dp| {
-                    if (parent_dp.base != ptr and parent_dp.offset + k <= 65536) {
-                        bindings[ptr] = .{ .base = parent_dp.base, .offset = parent_dp.offset + k, .from_set = from_set, .in_current_slice = true };
-                        derived_bases[parent_dp.base] = true;
+        if (matchPtrConst(out_items[out_items.len - 2], is_64)) |off_c| {
+            if (off_c > 0 and off_c <= 65536) {
+                const raw_base = out_items[out_items.len - 3].local_get;
+                const k: u32 = @intCast(off_c);
+                if (raw_base != ptr) {
+                    if (raw_base < write_counts.len and write_counts[raw_base] == 0) {
+                        try setDerivedBinding(gpa, bindings, active_bindings, undo_log, ptr, .{ .base = raw_base, .offset = k, .from_set = from_set, .in_current_slice = true });
+                        derived_bases[raw_base] = true;
+                    } else if (raw_base < bindings.len) {
+                        if (bindings[raw_base]) |parent_dp| {
+                            if (parent_dp.base != ptr and parent_dp.offset + k <= 65536) {
+                                try setDerivedBinding(gpa, bindings, active_bindings, undo_log, ptr, .{ .base = parent_dp.base, .offset = parent_dp.offset + k, .from_set = from_set, .in_current_slice = true });
+                                derived_bases[parent_dp.base] = true;
+                            }
+                        }
                     }
                 }
             }
@@ -2185,7 +2344,7 @@ fn bindDerivedPtrFromOut(
         if (raw_base != ptr and raw_base < bindings.len) {
             if (bindings[raw_base]) |parent_dp| {
                 if (parent_dp.base != ptr) {
-                    bindings[ptr] = .{ .base = parent_dp.base, .offset = parent_dp.offset, .from_set = from_set, .in_current_slice = true };
+                    try setDerivedBinding(gpa, bindings, active_bindings, undo_log, ptr, .{ .base = parent_dp.base, .offset = parent_dp.offset, .from_set = from_set, .in_current_slice = true });
                 }
             }
         }
@@ -2193,77 +2352,125 @@ fn bindDerivedPtrFromOut(
 }
 
 fn rewriteDerivedPtrsInSlice(
+    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     slice: []const Instr,
     param_count: u32,
     bindings: []?DerivedPtr,
+    active_bindings: *usize,
+    undo_log: *std.ArrayListUnmanaged(DerivedUndo),
+    mod_log: *std.ArrayListUnmanaged(u32),
+    in_nested_block: bool,
     derived_bases: []bool,
     write_counts: []const u32,
     read_counts: []const u32,
     fp: ?u32,
     sp_save: ?u32,
     is_post_inline: bool,
+    is_64: bool,
     had_offset_fold: *bool,
     out: *InstrList,
 ) Error!bool {
+    const add_op = ptrAddOp(is_64);
+    const max_off = maxMemArgOffset(is_64);
+    const max_ptr_imm: u64 = if (is_64) std.math.maxInt(i64) else std.math.maxInt(i32);
+    const cur_undo: ?*std.ArrayListUnmanaged(DerivedUndo) = if (in_nested_block) undo_log else null;
     var changed = false;
     var i: usize = 0;
     while (i < slice.len) {
         switch (slice[i]) {
             .block => |b_in| {
                 var b = b_in;
-                const blk_bindings = arena.dupe(?DerivedPtr, bindings) catch return error.OutOfMemory;
+                const undo_mark = undo_log.items.len;
+                const mod_start = mod_log.items.len;
                 var new_body: InstrList = .empty;
-                if (try rewriteDerivedPtrsInSlice(arena, b.body.items, param_count, blk_bindings, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, had_offset_fold, &new_body)) {
+                if (try rewriteDerivedPtrsInSlice(gpa, arena, b.body.items, param_count, bindings, active_bindings, undo_log, mod_log, true, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, is_64, had_offset_fold, &new_body)) {
                     changed = true;
                 }
                 b.body = new_body;
-                invalidateModifiedDerivedInSlice(b.body.items, bindings);
+                unwindDerivedUndo(bindings, active_bindings, undo_log, undo_mark);
+                if (active_bindings.* > 0) {
+                    for (mod_log.items[mod_start..]) |ml| {
+                        if (ml < bindings.len and bindings[ml] != null) {
+                            try setDerivedBinding(gpa, bindings, active_bindings, cur_undo, ml, null);
+                            if (active_bindings.* == 0) break;
+                        }
+                    }
+                }
+                if (!in_nested_block) mod_log.clearRetainingCapacity();
                 out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .loop => |l_in| {
                 var l = l_in;
-                invalidateModifiedDerivedInSlice(l.body.items, bindings);
-                const lp_bindings = arena.dupe(?DerivedPtr, bindings) catch return error.OutOfMemory;
-                for (lp_bindings) |*b_opt| {
-                    if (b_opt.*) |*dp| dp.in_current_slice = false;
+                try invalidateModifiedDerivedInSlice(gpa, l.body.items, bindings, active_bindings, cur_undo);
+                const undo_mark = undo_log.items.len;
+                const mod_start = mod_log.items.len;
+                if (active_bindings.* > 0) {
+                    for (bindings, 0..) |b_opt, b_idx| {
+                        if (b_opt) |dp| {
+                            if (dp.in_current_slice) {
+                                var dp2 = dp;
+                                dp2.in_current_slice = false;
+                                try setDerivedBinding(gpa, bindings, active_bindings, undo_log, @intCast(b_idx), dp2);
+                            }
+                        }
+                    }
                 }
                 var new_body: InstrList = .empty;
-                if (try rewriteDerivedPtrsInSlice(arena, l.body.items, param_count, lp_bindings, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, had_offset_fold, &new_body)) {
+                if (try rewriteDerivedPtrsInSlice(gpa, arena, l.body.items, param_count, bindings, active_bindings, undo_log, mod_log, true, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, is_64, had_offset_fold, &new_body)) {
                     changed = true;
                 }
                 l.body = new_body;
-                invalidateModifiedDerivedInSlice(l.body.items, bindings);
+                unwindDerivedUndo(bindings, active_bindings, undo_log, undo_mark);
+                if (active_bindings.* > 0) {
+                    for (mod_log.items[mod_start..]) |ml| {
+                        if (ml < bindings.len and bindings[ml] != null) {
+                            try setDerivedBinding(gpa, bindings, active_bindings, cur_undo, ml, null);
+                            if (active_bindings.* == 0) break;
+                        }
+                    }
+                }
+                if (!in_nested_block) mod_log.clearRetainingCapacity();
                 out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .if_ => |if_in| {
                 var if_inst = if_in;
-                const then_bindings = arena.dupe(?DerivedPtr, bindings) catch return error.OutOfMemory;
+                const mod_start = mod_log.items.len;
+                const undo_mark = undo_log.items.len;
                 var new_then: InstrList = .empty;
-                if (try rewriteDerivedPtrsInSlice(arena, if_inst.then_body.items, param_count, then_bindings, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, had_offset_fold, &new_then)) {
+                if (try rewriteDerivedPtrsInSlice(gpa, arena, if_inst.then_body.items, param_count, bindings, active_bindings, undo_log, mod_log, true, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, is_64, had_offset_fold, &new_then)) {
                     changed = true;
                 }
                 if_inst.then_body = new_then;
+                unwindDerivedUndo(bindings, active_bindings, undo_log, undo_mark);
                 if (if_inst.has_else) {
-                    const else_bindings = arena.dupe(?DerivedPtr, bindings) catch return error.OutOfMemory;
                     var new_else: InstrList = .empty;
-                    if (try rewriteDerivedPtrsInSlice(arena, if_inst.else_body.items, param_count, else_bindings, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, had_offset_fold, &new_else)) {
+                    if (try rewriteDerivedPtrsInSlice(gpa, arena, if_inst.else_body.items, param_count, bindings, active_bindings, undo_log, mod_log, true, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, is_64, had_offset_fold, &new_else)) {
                         changed = true;
                     }
                     if_inst.else_body = new_else;
+                    unwindDerivedUndo(bindings, active_bindings, undo_log, undo_mark);
                 }
-                invalidateModifiedDerivedInSlice(if_inst.then_body.items, bindings);
-                if (if_inst.has_else) invalidateModifiedDerivedInSlice(if_inst.else_body.items, bindings);
+                if (active_bindings.* > 0) {
+                    for (mod_log.items[mod_start..]) |ml| {
+                        if (ml < bindings.len and bindings[ml] != null) {
+                            try setDerivedBinding(gpa, bindings, active_bindings, cur_undo, ml, null);
+                            if (active_bindings.* == 0) break;
+                        }
+                    }
+                }
+                if (!in_nested_block) mod_log.clearRetainingCapacity();
                 out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
                 i += 1;
                 continue;
             },
             .local_set, .local_tee => |ptr| {
-                bindDerivedPtrFromOut(out.items, ptr, slice[i] == .local_set, param_count, fp, sp_save, write_counts, bindings, derived_bases);
+                if (in_nested_block) mod_log.append(gpa, ptr) catch return error.OutOfMemory;
+                try bindDerivedPtrFromOut(gpa, out.items, ptr, slice[i] == .local_set, param_count, fp, sp_save, write_counts, bindings, active_bindings, cur_undo, derived_bases, is_64);
                 out.append(arena, slice[i]) catch return error.OutOfMemory;
                 i += 1;
                 continue;
@@ -2272,47 +2479,50 @@ fn rewriteDerivedPtrsInSlice(
                 // Case 1: derived pointer local `ptr = base + K`
                 if (lidx < bindings.len) {
                     if (bindings[lidx]) |dp| {
-                        // Subcase 1a: `local.get ptr; i32.const C (C >= 0); i32.add`
+                        // Subcase 1a: `local.get ptr; ptr_const C (C >= 0); ptr_add`
                         if (i + 2 < slice.len and
-                            slice[i + 1] == .i32_const and slice[i + 1].i32_const >= 0 and
-                            slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == 0x6a)
+                            slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == add_op)
                         {
-                            const c: u64 = @intCast(slice[i + 1].i32_const);
-                            const total_off: u64 = @as(u64, dp.offset) + c;
-                            if (i + 3 < slice.len) {
-                                if (decodeLoadAccess(slice[i + 3])) |access| {
-                                    if (access.mem_idx == 0 and (access.opcode != 0xfd or access.simd_sub <= 0x0a) and
-                                        access.offset + total_off <= std.math.maxInt(u32))
-                                    {
+                            if (matchPtrConst(slice[i + 1], is_64)) |c_val| {
+                                if (c_val >= 0) {
+                                    const c: u64 = @intCast(c_val);
+                                    const total_off: u64 = @as(u64, dp.offset) + c;
+                                    if (i + 3 < slice.len) {
+                                        if (decodeLoadAccess(slice[i + 3])) |access| {
+                                            if (access.mem_idx == 0 and (access.opcode != 0xfd or access.simd_sub <= 0x0a) and
+                                                access.offset <= max_off - total_off)
+                                            {
+                                                out.append(arena, .{ .local_get = dp.base }) catch return error.OutOfMemory;
+                                                out.append(arena, try encodeLoadInstr(arena, access, access.align_val, access.offset + total_off)) catch return error.OutOfMemory;
+                                                changed = true;
+                                                had_offset_fold.* = true;
+                                                i += 4;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if (findSingleValueStoreIdx(slice, i + 3, dp.base)) |store_idx| {
+                                        const access = decodeStoreAccess(slice[store_idx]).?;
+                                        if (access.offset <= max_off - total_off) {
+                                            out.append(arena, .{ .local_get = dp.base }) catch return error.OutOfMemory;
+                                            _ = try rewriteDerivedPtrsInSlice(gpa, arena, slice[i + 3 .. store_idx], param_count, bindings, active_bindings, undo_log, mod_log, in_nested_block, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, is_64, had_offset_fold, out);
+                                            out.append(arena, try encodeStoreInstr(arena, access, access.align_val, access.offset + total_off)) catch return error.OutOfMemory;
+                                            changed = true;
+                                            had_offset_fold.* = true;
+                                            i = store_idx + 1;
+                                            continue;
+                                        }
+                                    }
+                                    if (total_off <= max_ptr_imm) {
                                         out.append(arena, .{ .local_get = dp.base }) catch return error.OutOfMemory;
-                                        out.append(arena, try encodeLoadInstr(arena, access, access.align_val, access.offset + total_off)) catch return error.OutOfMemory;
+                                        out.append(arena, makePtrConst(@intCast(total_off), is_64)) catch return error.OutOfMemory;
+                                        out.append(arena, .{ .numeric_op = add_op }) catch return error.OutOfMemory;
                                         changed = true;
                                         had_offset_fold.* = true;
-                                        i += 4;
+                                        i += 3;
                                         continue;
                                     }
                                 }
-                            }
-                            if (findSingleValueStoreIdx(slice, i + 3, dp.base)) |store_idx| {
-                                const access = decodeStoreAccess(slice[store_idx]).?;
-                                if (access.offset + total_off <= std.math.maxInt(u32)) {
-                                    out.append(arena, .{ .local_get = dp.base }) catch return error.OutOfMemory;
-                                    _ = try rewriteDerivedPtrsInSlice(arena, slice[i + 3 .. store_idx], param_count, bindings, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, had_offset_fold, out);
-                                    out.append(arena, try encodeStoreInstr(arena, access, access.align_val, access.offset + total_off)) catch return error.OutOfMemory;
-                                    changed = true;
-                                    had_offset_fold.* = true;
-                                    i = store_idx + 1;
-                                    continue;
-                                }
-                            }
-                            if (total_off <= std.math.maxInt(i32)) {
-                                out.append(arena, .{ .local_get = dp.base }) catch return error.OutOfMemory;
-                                out.append(arena, .{ .i32_const = @intCast(total_off) }) catch return error.OutOfMemory;
-                                out.append(arena, .{ .numeric_op = 0x6a }) catch return error.OutOfMemory;
-                                changed = true;
-                                had_offset_fold.* = true;
-                                i += 3;
-                                continue;
                             }
                         }
 
@@ -2320,7 +2530,7 @@ fn rewriteDerivedPtrsInSlice(
                         if (i + 1 < slice.len) {
                             if (decodeLoadAccess(slice[i + 1])) |access| {
                                 if (access.mem_idx == 0 and (access.opcode != 0xfd or access.simd_sub <= 0x0a) and
-                                    access.offset + dp.offset <= std.math.maxInt(u32))
+                                    access.offset <= max_off - dp.offset)
                                 {
                                     out.append(arena, .{ .local_get = dp.base }) catch return error.OutOfMemory;
                                     out.append(arena, try encodeLoadInstr(arena, access, access.align_val, access.offset + dp.offset)) catch return error.OutOfMemory;
@@ -2335,9 +2545,9 @@ fn rewriteDerivedPtrsInSlice(
                         // Subcase 1c: `local.get ptr; <val_expr>; <store offset=O>`
                         if (findSingleValueStoreIdx(slice, i + 1, dp.base)) |store_idx| {
                             const access = decodeStoreAccess(slice[store_idx]).?;
-                            if (access.offset + dp.offset <= std.math.maxInt(u32)) {
+                            if (access.offset <= max_off - dp.offset) {
                                 out.append(arena, .{ .local_get = dp.base }) catch return error.OutOfMemory;
-                                _ = try rewriteDerivedPtrsInSlice(arena, slice[i + 1 .. store_idx], param_count, bindings, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, had_offset_fold, out);
+                                _ = try rewriteDerivedPtrsInSlice(gpa, arena, slice[i + 1 .. store_idx], param_count, bindings, active_bindings, undo_log, mod_log, in_nested_block, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, is_64, had_offset_fold, out);
                                 out.append(arena, try encodeStoreInstr(arena, access, access.align_val, access.offset + dp.offset)) catch return error.OutOfMemory;
                                 changed = true;
                                 had_offset_fold.* = true;
@@ -2346,16 +2556,16 @@ fn rewriteDerivedPtrsInSlice(
                             }
                         }
 
-                        // Subcase 1d: single-write, single-read `ptr = base + K` -> inline `local.get base; i32.const K; i32.add`
+                        // Subcase 1d: single-write, single-read `ptr = base + K` -> inline `local.get base; ptr_const K; ptr_add`
                         if (dp.from_set and dp.in_current_slice and
                             lidx < write_counts.len and write_counts[lidx] == 1 and
                             lidx < read_counts.len and read_counts[lidx] == 1 and
-                            dp.offset <= std.math.maxInt(i32))
+                            dp.offset <= max_ptr_imm)
                         {
                             out.append(arena, .{ .local_get = dp.base }) catch return error.OutOfMemory;
                             if (dp.offset > 0) {
-                                out.append(arena, .{ .i32_const = @intCast(dp.offset) }) catch return error.OutOfMemory;
-                                out.append(arena, .{ .numeric_op = 0x6a }) catch return error.OutOfMemory;
+                                out.append(arena, makePtrConst(@intCast(dp.offset), is_64)) catch return error.OutOfMemory;
+                                out.append(arena, .{ .numeric_op = add_op }) catch return error.OutOfMemory;
                             }
                             changed = true;
                             had_offset_fold.* = true;
@@ -2365,93 +2575,96 @@ fn rewriteDerivedPtrsInSlice(
                     }
                 }
 
-                // Case 2: direct `local.get base; i32.const K (0 <= K <= 65536); i32.add`
+                // Case 2: direct `local.get base; ptr_const K (0 <= K <= 65536); ptr_add`
                 if (lidx < write_counts.len and write_counts[lidx] == 0 and
                     i + 2 < slice.len and
-                    slice[i + 1] == .i32_const and
-                    slice[i + 1].i32_const >= 0 and
-                    slice[i + 1].i32_const <= 65536 and
                     slice[i + 2] == .numeric_op and
-                    slice[i + 2].numeric_op == 0x6a)
+                    slice[i + 2].numeric_op == add_op)
                 {
-                    const k: u64 = @intCast(slice[i + 1].i32_const);
+                    if (matchPtrConst(slice[i + 1], is_64)) |k_val| {
+                        if (k_val >= 0 and k_val <= 65536) {
+                            const k: u64 = @intCast(k_val);
 
-                    // Subcase 2a: `local.get base; i32.const K; i32.add; local.tee ptr` followed by load/store
-                    if (i + 3 < slice.len and slice[i + 3] == .local_tee) {
-                        const ptr = slice[i + 3].local_tee;
-                        if (ptr >= param_count and ptr < bindings.len and ptr != lidx and
-                            (fp == null or ptr != fp.?) and (sp_save == null or ptr != sp_save.?))
-                        {
-                            if (i + 4 < slice.len) {
-                                if (decodeLoadAccess(slice[i + 4])) |access| {
+                            // Subcase 2a: `local.get base; ptr_const K; ptr_add; local.tee ptr` followed by load/store
+                            if (i + 3 < slice.len and slice[i + 3] == .local_tee) {
+                                const ptr = slice[i + 3].local_tee;
+                                if (ptr >= param_count and ptr < bindings.len and ptr != lidx and
+                                    (fp == null or ptr != fp.?) and (sp_save == null or ptr != sp_save.?))
+                                {
+                                    if (i + 4 < slice.len) {
+                                        if (decodeLoadAccess(slice[i + 4])) |access| {
+                                            if (access.mem_idx == 0 and (access.opcode != 0xfd or access.simd_sub <= 0x0a) and
+                                                access.offset <= max_off - k)
+                                            {
+                                                out.append(arena, slice[i]) catch return error.OutOfMemory;
+                                                out.append(arena, slice[i + 1]) catch return error.OutOfMemory;
+                                                out.append(arena, slice[i + 2]) catch return error.OutOfMemory;
+                                                if (in_nested_block) mod_log.append(gpa, ptr) catch return error.OutOfMemory;
+                                                try bindDerivedPtrFromOut(gpa, out.items, ptr, true, param_count, fp, sp_save, write_counts, bindings, active_bindings, cur_undo, derived_bases, is_64);
+                                                out.append(arena, .{ .local_set = ptr }) catch return error.OutOfMemory;
+                                                out.append(arena, .{ .local_get = lidx }) catch return error.OutOfMemory;
+                                                out.append(arena, try encodeLoadInstr(arena, access, access.align_val, access.offset + k)) catch return error.OutOfMemory;
+                                                changed = true;
+                                                had_offset_fold.* = true;
+                                                i += 5;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                    if (findSingleValueStoreIdx(slice, i + 4, lidx)) |store_idx| {
+                                        const access = decodeStoreAccess(slice[store_idx]).?;
+                                        if (access.offset <= max_off - k) {
+                                            out.append(arena, slice[i]) catch return error.OutOfMemory;
+                                            out.append(arena, slice[i + 1]) catch return error.OutOfMemory;
+                                            out.append(arena, slice[i + 2]) catch return error.OutOfMemory;
+                                            if (in_nested_block) mod_log.append(gpa, ptr) catch return error.OutOfMemory;
+                                            try bindDerivedPtrFromOut(gpa, out.items, ptr, true, param_count, fp, sp_save, write_counts, bindings, active_bindings, cur_undo, derived_bases, is_64);
+                                            out.append(arena, .{ .local_set = ptr }) catch return error.OutOfMemory;
+                                            out.append(arena, .{ .local_get = lidx }) catch return error.OutOfMemory;
+                                            _ = try rewriteDerivedPtrsInSlice(gpa, arena, slice[i + 4 .. store_idx], param_count, bindings, active_bindings, undo_log, mod_log, in_nested_block, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, is_64, had_offset_fold, out);
+                                            out.append(arena, try encodeStoreInstr(arena, access, access.align_val, access.offset + k)) catch return error.OutOfMemory;
+                                            changed = true;
+                                            had_offset_fold.* = true;
+                                            i = store_idx + 1;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Subcase 2b: `local.get base; ptr_const K; ptr_add; <load offset=O>`
+                            const allow_load_fold = (fp != null and lidx == fp.?) or
+                                is_post_inline or
+                                (lidx < derived_bases.len and derived_bases[lidx]);
+                            if (allow_load_fold and i + 3 < slice.len) {
+                                if (decodeLoadAccess(slice[i + 3])) |access| {
                                     if (access.mem_idx == 0 and (access.opcode != 0xfd or access.simd_sub <= 0x0a) and
-                                        access.offset + k <= std.math.maxInt(u32))
+                                        access.offset <= max_off - k)
                                     {
-                                        out.append(arena, slice[i]) catch return error.OutOfMemory;
-                                        out.append(arena, slice[i + 1]) catch return error.OutOfMemory;
-                                        out.append(arena, slice[i + 2]) catch return error.OutOfMemory;
-                                        bindDerivedPtrFromOut(out.items, ptr, true, param_count, fp, sp_save, write_counts, bindings, derived_bases);
-                                        out.append(arena, .{ .local_set = ptr }) catch return error.OutOfMemory;
                                         out.append(arena, .{ .local_get = lidx }) catch return error.OutOfMemory;
                                         out.append(arena, try encodeLoadInstr(arena, access, access.align_val, access.offset + k)) catch return error.OutOfMemory;
                                         changed = true;
                                         had_offset_fold.* = true;
-                                        i += 5;
+                                        i += 4;
                                         continue;
                                     }
                                 }
                             }
-                            if (findSingleValueStoreIdx(slice, i + 4, lidx)) |store_idx| {
-                                const access = decodeStoreAccess(slice[store_idx]).?;
-                                if (access.offset + k <= std.math.maxInt(u32)) {
-                                    out.append(arena, slice[i]) catch return error.OutOfMemory;
-                                    out.append(arena, slice[i + 1]) catch return error.OutOfMemory;
-                                    out.append(arena, slice[i + 2]) catch return error.OutOfMemory;
-                                    bindDerivedPtrFromOut(out.items, ptr, true, param_count, fp, sp_save, write_counts, bindings, derived_bases);
-                                    out.append(arena, .{ .local_set = ptr }) catch return error.OutOfMemory;
-                                    out.append(arena, .{ .local_get = lidx }) catch return error.OutOfMemory;
-                                    _ = try rewriteDerivedPtrsInSlice(arena, slice[i + 4 .. store_idx], param_count, bindings, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, had_offset_fold, out);
-                                    out.append(arena, try encodeStoreInstr(arena, access, access.align_val, access.offset + k)) catch return error.OutOfMemory;
-                                    changed = true;
-                                    had_offset_fold.* = true;
-                                    i = store_idx + 1;
-                                    continue;
+
+                            // Subcase 2c: `local.get base; ptr_const K; ptr_add; <val_expr>; <store offset=O>`
+                            if (allow_load_fold) {
+                                if (findSingleValueStoreIdx(slice, i + 3, lidx)) |store_idx| {
+                                    const access = decodeStoreAccess(slice[store_idx]).?;
+                                    if (access.offset <= max_off - k) {
+                                        out.append(arena, .{ .local_get = lidx }) catch return error.OutOfMemory;
+                                        _ = try rewriteDerivedPtrsInSlice(gpa, arena, slice[i + 3 .. store_idx], param_count, bindings, active_bindings, undo_log, mod_log, in_nested_block, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, is_64, had_offset_fold, out);
+                                        out.append(arena, try encodeStoreInstr(arena, access, access.align_val, access.offset + k)) catch return error.OutOfMemory;
+                                        changed = true;
+                                        had_offset_fold.* = true;
+                                        i = store_idx + 1;
+                                        continue;
+                                    }
                                 }
-                            }
-                        }
-                    }
-
-                    // Subcase 2b: `local.get base; i32.const K; i32.add; <load offset=O>`
-                    const allow_load_fold = (fp != null and lidx == fp.?) or
-                        is_post_inline or
-                        (lidx < derived_bases.len and derived_bases[lidx]);
-                    if (allow_load_fold and i + 3 < slice.len) {
-                        if (decodeLoadAccess(slice[i + 3])) |access| {
-                            if (access.mem_idx == 0 and (access.opcode != 0xfd or access.simd_sub <= 0x0a) and
-                                access.offset + k <= std.math.maxInt(u32))
-                            {
-                                out.append(arena, .{ .local_get = lidx }) catch return error.OutOfMemory;
-                                out.append(arena, try encodeLoadInstr(arena, access, access.align_val, access.offset + k)) catch return error.OutOfMemory;
-                                changed = true;
-                                had_offset_fold.* = true;
-                                i += 4;
-                                continue;
-                            }
-                        }
-                    }
-
-                    // Subcase 2c: `local.get base; i32.const K; i32.add; <val_expr>; <store offset=O>`
-                    if (allow_load_fold) {
-                        if (findSingleValueStoreIdx(slice, i + 3, lidx)) |store_idx| {
-                            const access = decodeStoreAccess(slice[store_idx]).?;
-                            if (access.offset + k <= std.math.maxInt(u32)) {
-                                out.append(arena, .{ .local_get = lidx }) catch return error.OutOfMemory;
-                                _ = try rewriteDerivedPtrsInSlice(arena, slice[i + 3 .. store_idx], param_count, bindings, derived_bases, write_counts, read_counts, fp, sp_save, is_post_inline, had_offset_fold, out);
-                                out.append(arena, try encodeStoreInstr(arena, access, access.align_val, access.offset + k)) catch return error.OutOfMemory;
-                                changed = true;
-                                had_offset_fold.* = true;
-                                i = store_idx + 1;
-                                continue;
                             }
                         }
                     }
@@ -2460,8 +2673,13 @@ fn rewriteDerivedPtrsInSlice(
             else => {},
         }
         out.append(arena, slice[i]) catch return error.OutOfMemory;
-        if (slice[i].isUnconditionalTransfer()) {
-            @memset(bindings, null);
+        if (slice[i].isUnconditionalTransfer() and active_bindings.* > 0) {
+            for (bindings, 0..) |b_opt, b_idx| {
+                if (b_opt != null) {
+                    try setDerivedBinding(gpa, bindings, active_bindings, cur_undo, @intCast(b_idx), null);
+                    if (active_bindings.* == 0) break;
+                }
+            }
         }
         i += 1;
     }
@@ -2469,11 +2687,13 @@ fn rewriteDerivedPtrsInSlice(
 }
 
 fn foldDerivedPtrOffsets(
+    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     module: *const Mod.Module,
     func: *const Mod.Func,
     root_list: *InstrList,
     is_post_inline: bool,
+    is_64: bool,
     had_offset_fold: *bool,
 ) Error!bool {
     const sig = getFuncSignature(module, func) orelse return false;
@@ -2481,46 +2701,52 @@ fn foldDerivedPtrOffsets(
     const total_locals: usize = param_count + func.local_types.items.len;
     if (total_locals == 0) return false;
 
-    const frame = detectShadowStackFrame(root_list.items);
+    const frame = detectShadowStackFrame(root_list.items, is_64);
     const body_slice = if (frame) |f| root_list.items[f.body_start..f.body_end] else root_list.items;
     if (body_slice.len == 0) return false;
 
-    const write_counts = arena.alloc(u32, total_locals) catch return error.OutOfMemory;
+    const write_counts = gpa.alloc(u32, total_locals) catch return error.OutOfMemory;
+    defer gpa.free(write_counts);
     @memset(write_counts, 0);
     countLocalWritesInSlice(body_slice, write_counts);
 
-    const init_read_counts = arena.alloc(u32, total_locals) catch return error.OutOfMemory;
+    const init_read_counts = gpa.alloc(u32, total_locals) catch return error.OutOfMemory;
+    defer gpa.free(init_read_counts);
     @memset(init_read_counts, 0);
     countLocalReadsInSlice(body_slice, init_read_counts);
 
-    const bindings = arena.alloc(?DerivedPtr, total_locals) catch return error.OutOfMemory;
+    const bindings = gpa.alloc(?DerivedPtr, total_locals) catch return error.OutOfMemory;
+    defer gpa.free(bindings);
     @memset(bindings, null);
-    const derived_bases = arena.alloc(bool, total_locals) catch return error.OutOfMemory;
+    const derived_bases = gpa.alloc(bool, total_locals) catch return error.OutOfMemory;
+    defer gpa.free(derived_bases);
     @memset(derived_bases, false);
-    collectDerivedBasesInSlice(body_slice, param_count, write_counts, derived_bases);
+    collectDerivedBasesInSlice(body_slice, param_count, write_counts, derived_bases, is_64);
+
+    var active_bindings: usize = 0;
+    var undo_log: std.ArrayListUnmanaged(DerivedUndo) = .empty;
+    defer undo_log.deinit(gpa);
+    var mod_log: std.ArrayListUnmanaged(u32) = .empty;
+    defer mod_log.deinit(gpa);
 
     var rewritten_body: InstrList = .empty;
     rewritten_body.ensureTotalCapacity(arena, body_slice.len) catch return error.OutOfMemory;
     const fp_opt: ?u32 = if (frame) |f| f.fp else null;
     const sp_opt: ?u32 = if (frame) |f| f.sp_save else null;
-    if (!(try rewriteDerivedPtrsInSlice(arena, body_slice, param_count, bindings, derived_bases, write_counts, init_read_counts, fp_opt, sp_opt, is_post_inline, had_offset_fold, &rewritten_body))) {
+    if (!(try rewriteDerivedPtrsInSlice(gpa, arena, body_slice, param_count, bindings, &active_bindings, &undo_log, &mod_log, false, derived_bases, write_counts, init_read_counts, fp_opt, sp_opt, is_post_inline, is_64, had_offset_fold, &rewritten_body))) {
         return false;
     }
 
     while (true) {
-        var read_counts: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-        try countLocalReads(&rewritten_body, arena, &read_counts);
+        @memset(init_read_counts, 0);
+        countLocalReadsInSlice(rewritten_body.items, init_read_counts);
         if (frame) |f| {
-            const fp_entry = read_counts.getOrPut(arena, f.fp) catch return error.OutOfMemory;
-            if (!fp_entry.found_existing) fp_entry.value_ptr.* = 0;
-            fp_entry.value_ptr.* += 1;
+            if (f.fp < init_read_counts.len) init_read_counts[f.fp] += 1;
             if (f.sp_save) |sp| {
-                const sp_entry = read_counts.getOrPut(arena, sp) catch return error.OutOfMemory;
-                if (!sp_entry.found_existing) sp_entry.value_ptr.* = 0;
-                sp_entry.value_ptr.* += 1;
+                if (sp < init_read_counts.len) init_read_counts[sp] += 1;
             }
         }
-        if (!(try eliminateDeadLocalStores(arena, &rewritten_body, &read_counts))) break;
+        if (!(try eliminateDeadLocalStores(arena, &rewritten_body, init_read_counts))) break;
     }
 
     if (frame) |f| {
@@ -2608,8 +2834,10 @@ fn analyzeFpUsesInSlice(
     sp_save: ?u32,
     frame_size: u64,
     in_loop: bool,
+    is_64: bool,
     slots: *std.ArrayListUnmanaged(ScalarSlotCand),
 ) Error!bool {
+    const add_op = ptrAddOp(is_64);
     var i: usize = 0;
     while (i < slice.len) {
         switch (slice[i]) {
@@ -2638,14 +2866,14 @@ fn analyzeFpUsesInSlice(
                     if (findSingleValueStoreIdx(slice, i + 1, fp)) |store_idx| {
                         const access = decodeStoreAccess(slice[store_idx]).?;
                         if (access.mem_idx != 0 or access.offset + access.size > frame_size) return false;
-                        if (!(try analyzeFpUsesInSlice(arena, slice[i + 1 .. store_idx], fp, sp_save, frame_size, in_loop, slots))) {
+                        if (!(try analyzeFpUsesInSlice(arena, slice[i + 1 .. store_idx], fp, sp_save, frame_size, in_loop, is_64, slots))) {
                             return false;
                         }
                         try recordShadowSlotAccess(arena, slots, access.offset, access.size, fullWidthStoreValType(access), true, in_loop);
                         i = store_idx + 1;
                         continue;
                     }
-                    if (matchStackFrameCopyAt(slice, i, fp)) |copy_cand| {
+                    if (matchStackFrameCopyAt(slice, i, fp, is_64)) |copy_cand| {
                         if (copy_cand.dst_offset + copy_cand.copy_len > frame_size) return false;
                         if (copy_cand.copy_len > std.math.maxInt(u32)) return false;
                         if (sp_save != null and copy_cand.src_local == sp_save.?) return false;
@@ -2658,7 +2886,7 @@ fn analyzeFpUsesInSlice(
                         continue;
                     }
                     // `memory.copy` where `src` is `fp` or `fp + src_off`:
-                    if (matchFpSrcCopyAt(slice, i, fp)) |src_copy| {
+                    if (matchFpSrcCopyAt(slice, i, fp, is_64)) |src_copy| {
                         if (src_copy.src_offset + src_copy.copy_len > frame_size) return false;
                         if (src_copy.copy_len > std.math.maxInt(u32)) return false;
                         try recordShadowSlotAccess(arena, slots, src_copy.src_offset, @intCast(src_copy.copy_len), null, false, in_loop);
@@ -2666,51 +2894,54 @@ fn analyzeFpUsesInSlice(
                         continue;
                     }
                     // `memory.fill` where `dst` is `fp` or `fp + dst_off`:
-                    if (matchFpFillAt(slice, i, fp)) |fill_cand| {
+                    if (matchFpFillAt(slice, i, fp, is_64)) |fill_cand| {
                         if (fill_cand.dst_offset + fill_cand.fill_len > frame_size) return false;
                         if (fill_cand.fill_len > std.math.maxInt(u32)) return false;
                         try recordShadowSlotAccess(arena, slots, fill_cand.dst_offset, @intCast(fill_cand.fill_len), null, true, in_loop);
                         i = fill_cand.end_idx;
                         continue;
                     }
-                    // In-function non-escaping address `local.get fp; i32.const c; i32.add` (`c >= 0`)
+                    // In-function non-escaping address `local.get fp; ptr_const c; ptr_add` (`c >= 0`)
                     // consumed directly by a load or store (never passed to a call or stored as a pointer,
                     // preserving `@fieldParentPtr` safety):
                     if (i + 3 < slice.len and
-                        slice[i + 1] == .i32_const and slice[i + 1].i32_const >= 0 and
-                        slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == 0x6a)
+                        slice[i + 2] == .numeric_op and slice[i + 2].numeric_op == add_op)
                     {
-                        const add_off: u64 = @intCast(slice[i + 1].i32_const);
-                        if (decodeLoadAccess(slice[i + 3])) |access| {
-                            if (access.mem_idx != 0 or (access.opcode == 0xfd and access.simd_sub > 0x0a)) return false;
-                            if (add_off + access.offset + access.size > frame_size) return false;
-                            try recordShadowSlotAccess(arena, slots, add_off + access.offset, access.size, null, false, in_loop);
-                            i += 4;
-                            continue;
-                        }
-                        if (findSingleValueStoreIdx(slice, i + 3, fp)) |store_idx| {
-                            const access = decodeStoreAccess(slice[store_idx]).?;
-                            if (access.mem_idx != 0 or add_off + access.offset + access.size > frame_size) return false;
-                            if (!(try analyzeFpUsesInSlice(arena, slice[i + 3 .. store_idx], fp, sp_save, frame_size, in_loop, slots))) {
-                                return false;
+                        if (matchPtrConst(slice[i + 1], is_64)) |off_c| {
+                            if (off_c >= 0) {
+                                const add_off: u64 = @intCast(off_c);
+                                if (decodeLoadAccess(slice[i + 3])) |access| {
+                                    if (access.mem_idx != 0 or (access.opcode == 0xfd and access.simd_sub > 0x0a)) return false;
+                                    if (add_off + access.offset + access.size > frame_size) return false;
+                                    try recordShadowSlotAccess(arena, slots, add_off + access.offset, access.size, null, false, in_loop);
+                                    i += 4;
+                                    continue;
+                                }
+                                if (findSingleValueStoreIdx(slice, i + 3, fp)) |store_idx| {
+                                    const access = decodeStoreAccess(slice[store_idx]).?;
+                                    if (access.mem_idx != 0 or add_off + access.offset + access.size > frame_size) return false;
+                                    if (!(try analyzeFpUsesInSlice(arena, slice[i + 3 .. store_idx], fp, sp_save, frame_size, in_loop, is_64, slots))) {
+                                        return false;
+                                    }
+                                    try recordShadowSlotAccess(arena, slots, add_off + access.offset, access.size, null, true, in_loop);
+                                    i = store_idx + 1;
+                                    continue;
+                                }
                             }
-                            try recordShadowSlotAccess(arena, slots, add_off + access.offset, access.size, null, true, in_loop);
-                            i = store_idx + 1;
-                            continue;
                         }
                     }
                     return false;
                 }
             },
             .block => |b| {
-                if (!(try analyzeFpUsesInSlice(arena, b.body.items, fp, sp_save, frame_size, in_loop, slots))) return false;
+                if (!(try analyzeFpUsesInSlice(arena, b.body.items, fp, sp_save, frame_size, in_loop, is_64, slots))) return false;
             },
             .loop => |l| {
-                if (!(try analyzeFpUsesInSlice(arena, l.body.items, fp, sp_save, frame_size, true, slots))) return false;
+                if (!(try analyzeFpUsesInSlice(arena, l.body.items, fp, sp_save, frame_size, true, is_64, slots))) return false;
             },
             .if_ => |if_inst| {
-                if (!(try analyzeFpUsesInSlice(arena, if_inst.then_body.items, fp, sp_save, frame_size, in_loop, slots))) return false;
-                if (if_inst.has_else and !(try analyzeFpUsesInSlice(arena, if_inst.else_body.items, fp, sp_save, frame_size, in_loop, slots))) return false;
+                if (!(try analyzeFpUsesInSlice(arena, if_inst.then_body.items, fp, sp_save, frame_size, in_loop, is_64, slots))) return false;
+                if (if_inst.has_else and !(try analyzeFpUsesInSlice(arena, if_inst.else_body.items, fp, sp_save, frame_size, in_loop, is_64, slots))) return false;
             },
             else => {},
         }
@@ -2805,9 +3036,10 @@ fn scalarizeShadowStackSlots(
     func: *Mod.Func,
     root_list: *InstrList,
     is_post_inline: bool,
+    is_64: bool,
     had_offset_fold: bool,
 ) Error!bool {
-    const frame = detectShadowStackFrame(root_list.items) orelse return false;
+    const frame = detectShadowStackFrame(root_list.items, is_64) orelse return false;
     const body_slice = root_list.items[frame.body_start..frame.body_end];
 
     if (!sliceUsesLocalOrEarlyExit(body_slice, frame.fp, frame.sp_save, frame.has_epilogue) and
@@ -2825,7 +3057,7 @@ fn scalarizeShadowStackSlots(
     }
 
     var slots: std.ArrayListUnmanaged(ScalarSlotCand) = .empty;
-    if (!(try analyzeFpUsesInSlice(arena, body_slice, frame.fp, frame.sp_save, frame.frame_size, false, &slots))) {
+    if (!(try analyzeFpUsesInSlice(arena, body_slice, frame.fp, frame.sp_save, frame.frame_size, false, is_64, &slots))) {
         return false;
     }
     if (slots.items.len == 0) return false;
@@ -3033,13 +3265,14 @@ fn invalidateMemEntriesForCall(active: *std.ArrayListUnmanaged(TrackedMemEntry),
 
 fn invalidateClobberedMemEntries(
     list: *const InstrList,
-    arena: std.mem.Allocator,
+    gpa: std.mem.Allocator,
     active: *std.ArrayListUnmanaged(TrackedMemEntry),
     non_escaping_fp: ?u32,
 ) Error!void {
     if (active.items.len == 0) return;
     var mod_locals: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    try collectModifiedLocals(list, arena, &mod_locals);
+    defer mod_locals.deinit(gpa);
+    try collectModifiedLocals(list, gpa, &mod_locals);
     var it = mod_locals.keyIterator();
     while (it.next()) |k| {
         invalidateMemEntriesForLocal(active, k.*);
@@ -3361,10 +3594,45 @@ fn emitForwardedLoadValue(
     return false;
 }
 
+const MemClobberEvent = union(enum) {
+    local_write: u32,
+    store: struct { known_base: ?u32, offset: u64, size: u32 },
+    call,
+    barrier,
+};
+
+fn applyMemClobberEvents(
+    active: *std.ArrayListUnmanaged(TrackedMemEntry),
+    events: []const MemClobberEvent,
+    non_escaping_fp: ?u32,
+) void {
+    if (active.items.len == 0 or events.len == 0) return;
+    for (events) |ev| {
+        if (ev == .local_write) {
+            invalidateMemEntriesForLocal(active, ev.local_write);
+            if (active.items.len == 0) return;
+        }
+    }
+    for (events) |ev| {
+        switch (ev) {
+            .local_write => {},
+            .store => |s| invalidateMemEntriesForStore(active, s.known_base, s.offset, s.size, non_escaping_fp),
+            .call => invalidateMemEntriesForCall(active, non_escaping_fp),
+            .barrier => {
+                active.clearRetainingCapacity();
+                return;
+            },
+        }
+        if (active.items.len == 0) return;
+    }
+}
+
 fn forwardAndEliminateMemBlock(
+    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     list: *InstrList,
     active: *std.ArrayListUnmanaged(TrackedMemEntry),
+    mem_events: ?*std.ArrayListUnmanaged(MemClobberEvent),
     non_escaping_fp: ?u32,
     skip_exact_fp_store_forward: bool,
     is_epilogue_block: bool,
@@ -3374,6 +3642,7 @@ fn forwardAndEliminateMemBlock(
     out.ensureTotalCapacity(arena, list.items.len + 8) catch return error.OutOfMemory;
 
     var pending_stores: std.ArrayListUnmanaged(PendingDeadStore) = .empty;
+    defer pending_stores.deinit(gpa);
     var any_nop_store = false;
     var just_loaded: ?struct { base_local: u32, access: MemAccessInfo } = null;
 
@@ -3439,6 +3708,10 @@ fn forwardAndEliminateMemBlock(
                 const base_local = out.items[out.items.len - 2].local_get;
                 const val_instr = out.items[out.items.len - 1];
 
+                if (mem_events) |ev| {
+                    ev.append(gpa, .{ .store = .{ .known_base = base_local, .offset = store_acc.offset, .size = store_acc.size } }) catch return error.OutOfMemory;
+                }
+
                 // Overwrite DSE: check if an active pending store on `base_local` is completely covered
                 for (pending_stores.items) |*ps| {
                     if (!ps.active) continue;
@@ -3459,7 +3732,7 @@ fn forwardAndEliminateMemBlock(
                 }
 
                 invalidateMemEntriesForStore(active, base_local, store_acc.offset, store_acc.size, non_escaping_fp);
-                active.append(arena, .{
+                active.append(gpa, .{
                     .base_local = base_local,
                     .offset = store_acc.offset,
                     .size = store_acc.size,
@@ -3468,7 +3741,7 @@ fn forwardAndEliminateMemBlock(
                     .val_instr = val_instr,
                     .is_from_store = true,
                 }) catch return error.OutOfMemory;
-                pending_stores.append(arena, .{
+                pending_stores.append(gpa, .{
                     .base_local = base_local,
                     .offset = store_acc.offset,
                     .size = store_acc.size,
@@ -3484,6 +3757,13 @@ fn forwardAndEliminateMemBlock(
                         if (val_start >= 1 and out.items[val_start - 1] == .local_get) {
                             known_base = out.items[val_start - 1].local_get;
                         }
+                    }
+                }
+                if (mem_events) |ev| {
+                    if (store_acc.mem_idx != 0) {
+                        ev.append(gpa, .barrier) catch return error.OutOfMemory;
+                    } else {
+                        ev.append(gpa, .{ .store = .{ .known_base = known_base, .offset = store_acc.offset, .size = store_acc.size } }) catch return error.OutOfMemory;
                     }
                 }
                 for (pending_stores.items) |*ps| {
@@ -3503,7 +3783,7 @@ fn forwardAndEliminateMemBlock(
                     if (out.items.len >= 1 and out.items[out.items.len - 1] == .local_tee) {
                         const tee_local = out.items[out.items.len - 1].local_tee;
                         if (tee_local != kb) {
-                            active.append(arena, .{
+                            active.append(gpa, .{
                                 .base_local = kb,
                                 .offset = store_acc.offset,
                                 .size = store_acc.size,
@@ -3533,6 +3813,7 @@ fn forwardAndEliminateMemBlock(
 
         switch (inst) {
             .local_set => |x| {
+                if (mem_events) |ev| ev.append(gpa, .{ .local_write = x }) catch return error.OutOfMemory;
                 invalidateMemEntriesForLocal(active, x);
                 for (pending_stores.items) |*ps| {
                     if (ps.base_local == x) ps.active = false;
@@ -3540,7 +3821,7 @@ fn forwardAndEliminateMemBlock(
                 if (prev_loaded) |jl| {
                     if (x != jl.base_local) {
                         invalidateMemEntriesForStore(active, jl.base_local, jl.access.offset, jl.access.size, non_escaping_fp);
-                        active.append(arena, .{
+                        active.append(gpa, .{
                             .base_local = jl.base_local,
                             .offset = jl.access.offset,
                             .size = jl.access.size,
@@ -3554,6 +3835,7 @@ fn forwardAndEliminateMemBlock(
                 out.append(arena, inst) catch return error.OutOfMemory;
             },
             .local_tee => |x| {
+                if (mem_events) |ev| ev.append(gpa, .{ .local_write = x }) catch return error.OutOfMemory;
                 invalidateMemEntriesForLocal(active, x);
                 for (pending_stores.items) |*ps| {
                     if (ps.base_local == x) ps.active = false;
@@ -3561,7 +3843,7 @@ fn forwardAndEliminateMemBlock(
                 if (prev_loaded) |jl| {
                     if (x != jl.base_local) {
                         invalidateMemEntriesForStore(active, jl.base_local, jl.access.offset, jl.access.size, non_escaping_fp);
-                        active.append(arena, .{
+                        active.append(gpa, .{
                             .base_local = jl.base_local,
                             .offset = jl.access.offset,
                             .size = jl.access.size,
@@ -3577,38 +3859,77 @@ fn forwardAndEliminateMemBlock(
             .block => |b_in| {
                 for (pending_stores.items) |*ps| ps.active = false;
                 var b = b_in;
-                var blk_active = active.clone(arena) catch return error.OutOfMemory;
-                if (try forwardAndEliminateMemBlock(arena, &b.body, &blk_active, non_escaping_fp, skip_exact_fp_store_forward, false)) {
+                var blk_active: std.ArrayListUnmanaged(TrackedMemEntry) = if (active.items.len > 0)
+                    active.clone(gpa) catch return error.OutOfMemory
+                else
+                    .empty;
+                defer blk_active.deinit(gpa);
+                var local_ev: std.ArrayListUnmanaged(MemClobberEvent) = .empty;
+                defer local_ev.deinit(gpa);
+                const child_ev: ?*std.ArrayListUnmanaged(MemClobberEvent) = if (mem_events) |ev|
+                    ev
+                else if (active.items.len > 0)
+                    &local_ev
+                else
+                    null;
+                const ev_start = if (child_ev) |ev| ev.items.len else 0;
+                if (try forwardAndEliminateMemBlock(gpa, arena, &b.body, &blk_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
                     changed = true;
                 }
-                try invalidateClobberedMemEntries(&b.body, arena, active, non_escaping_fp);
+                if (child_ev) |ev| {
+                    applyMemClobberEvents(active, ev.items[ev_start..], non_escaping_fp);
+                }
                 out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
             },
             .if_ => |if_in| {
                 for (pending_stores.items) |*ps| ps.active = false;
                 var if_inst = if_in;
-                var then_active = active.clone(arena) catch return error.OutOfMemory;
-                if (try forwardAndEliminateMemBlock(arena, &if_inst.then_body, &then_active, non_escaping_fp, skip_exact_fp_store_forward, false)) {
-                    changed = true;
-                }
-                if (if_inst.has_else) {
-                    var else_active = active.clone(arena) catch return error.OutOfMemory;
-                    if (try forwardAndEliminateMemBlock(arena, &if_inst.else_body, &else_active, non_escaping_fp, skip_exact_fp_store_forward, false)) {
+                var local_ev: std.ArrayListUnmanaged(MemClobberEvent) = .empty;
+                defer local_ev.deinit(gpa);
+                const child_ev: ?*std.ArrayListUnmanaged(MemClobberEvent) = if (mem_events) |ev|
+                    ev
+                else if (active.items.len > 0)
+                    &local_ev
+                else
+                    null;
+                const ev_start = if (child_ev) |ev| ev.items.len else 0;
+                {
+                    var then_active: std.ArrayListUnmanaged(TrackedMemEntry) = if (active.items.len > 0)
+                        active.clone(gpa) catch return error.OutOfMemory
+                    else
+                        .empty;
+                    defer then_active.deinit(gpa);
+                    if (try forwardAndEliminateMemBlock(gpa, arena, &if_inst.then_body, &then_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
                         changed = true;
                     }
                 }
-                try invalidateClobberedMemEntries(&if_inst.then_body, arena, active, non_escaping_fp);
                 if (if_inst.has_else) {
-                    try invalidateClobberedMemEntries(&if_inst.else_body, arena, active, non_escaping_fp);
+                    var else_active: std.ArrayListUnmanaged(TrackedMemEntry) = if (active.items.len > 0)
+                        active.clone(gpa) catch return error.OutOfMemory
+                    else
+                        .empty;
+                    defer else_active.deinit(gpa);
+                    if (try forwardAndEliminateMemBlock(gpa, arena, &if_inst.else_body, &else_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
+                        changed = true;
+                    }
+                }
+                if (child_ev) |ev| {
+                    applyMemClobberEvents(active, ev.items[ev_start..], non_escaping_fp);
                 }
                 out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
             },
             .loop => |lp_in| {
                 for (pending_stores.items) |*ps| ps.active = false;
                 var lp = lp_in;
-                try invalidateClobberedMemEntries(&lp.body, arena, active, non_escaping_fp);
-                var lp_active = active.clone(arena) catch return error.OutOfMemory;
-                if (try forwardAndEliminateMemBlock(arena, &lp.body, &lp_active, non_escaping_fp, skip_exact_fp_store_forward, false)) {
+                if (active.items.len > 0) {
+                    try invalidateClobberedMemEntries(&lp.body, gpa, active, non_escaping_fp);
+                }
+                var lp_active: std.ArrayListUnmanaged(TrackedMemEntry) = if (active.items.len > 0)
+                    active.clone(gpa) catch return error.OutOfMemory
+                else
+                    .empty;
+                defer lp_active.deinit(gpa);
+                if (try forwardAndEliminateMemBlock(gpa, arena, &lp.body, &lp_active, mem_events, non_escaping_fp, skip_exact_fp_store_forward, false)) {
                     changed = true;
                 }
                 out.append(arena, .{ .loop = lp }) catch return error.OutOfMemory;
@@ -3618,6 +3939,7 @@ fn forwardAndEliminateMemBlock(
                 out.append(arena, inst) catch return error.OutOfMemory;
             },
             .call, .return_call, .return_call_indirect => {
+                if (mem_events) |ev| ev.append(gpa, .call) catch return error.OutOfMemory;
                 for (pending_stores.items) |*ps| {
                     if (!(non_escaping_fp != null and ps.base_local == non_escaping_fp.?)) {
                         ps.active = false;
@@ -3629,6 +3951,7 @@ fn forwardAndEliminateMemBlock(
             .raw => |r| {
                 if (r.len > 0) switch (r[0]) {
                     0x10, 0x11, 0x12, 0x13, 0x14, 0x15 => {
+                        if (mem_events) |ev| ev.append(gpa, .call) catch return error.OutOfMemory;
                         for (pending_stores.items) |*ps| {
                             if (!(non_escaping_fp != null and ps.base_local == non_escaping_fp.?)) {
                                 ps.active = false;
@@ -3637,6 +3960,7 @@ fn forwardAndEliminateMemBlock(
                         invalidateMemEntriesForCall(active, non_escaping_fp);
                     },
                     0x40, 0xfb, 0xfe => {
+                        if (mem_events) |ev| ev.append(gpa, .barrier) catch return error.OutOfMemory;
                         for (pending_stores.items) |*ps| ps.active = false;
                         active.clearRetainingCapacity();
                     },
@@ -3644,6 +3968,7 @@ fn forwardAndEliminateMemBlock(
                         var p: usize = 1;
                         const sub = readU32(r, &p) catch 0xff;
                         if (sub >= 0x08 and sub <= 0x0b) {
+                            if (mem_events) |ev| ev.append(gpa, .barrier) catch return error.OutOfMemory;
                             for (pending_stores.items) |*ps| ps.active = false;
                             active.clearRetainingCapacity();
                         }
@@ -3653,7 +3978,10 @@ fn forwardAndEliminateMemBlock(
                         const sub = readU32(r, &p) catch 0xffff;
                         if (sub >= 0x54 and sub <= 0x5b) {
                             for (pending_stores.items) |*ps| ps.active = false;
-                            if (sub >= 0x58) active.clearRetainingCapacity();
+                            if (sub >= 0x58) {
+                                if (mem_events) |ev| ev.append(gpa, .barrier) catch return error.OutOfMemory;
+                                active.clearRetainingCapacity();
+                            }
                         }
                     },
                     else => {},
@@ -3698,9 +4026,10 @@ fn forwardAndEliminateMemBlock(
     return changed;
 }
 
-fn forwardAndEliminateMemoryOps(arena: std.mem.Allocator, root_list: *InstrList) Error!bool {
+fn forwardAndEliminateMemoryOps(gpa: std.mem.Allocator, arena: std.mem.Allocator, root_list: *InstrList, is_64: bool) Error!bool {
     var active: std.ArrayListUnmanaged(TrackedMemEntry) = .empty;
-    if (detectShadowStackFrame(root_list.items)) |frame| {
+    defer active.deinit(gpa);
+    if (detectShadowStackFrame(root_list.items, is_64)) |frame| {
         const body_slice = root_list.items[frame.body_start..frame.body_end];
         const fp_never_escapes = checkFpNeverEscapesToCallOrMem(body_slice, frame.fp, frame.has_epilogue);
         const non_escaping_fp: ?u32 = if (fp_never_escapes) frame.fp else null;
@@ -3723,11 +4052,13 @@ fn forwardAndEliminateMemoryOps(arena: std.mem.Allocator, root_list: *InstrList)
 
         var body_list: InstrList = .empty;
         body_list.appendSlice(arena, body_slice) catch return error.OutOfMemory;
-        const self_off_changed = try foldSelfOffsetStores(arena, &body_list, frame.fp, frame.sp_save);
+        const self_off_changed = try foldSelfOffsetStores(arena, &body_list, frame.fp, frame.sp_save, is_64);
         const mem_changed = try forwardAndEliminateMemBlock(
+            gpa,
             arena,
             &body_list,
             &active,
+            null,
             non_escaping_fp,
             skip_exact_fp_store_forward,
             true,
@@ -3753,8 +4084,8 @@ fn forwardAndEliminateMemoryOps(arena: std.mem.Allocator, root_list: *InstrList)
         return true;
     }
 
-    const self_off_changed = try foldSelfOffsetStores(arena, root_list, null, null);
-    const mem_changed = try forwardAndEliminateMemBlock(arena, root_list, &active, null, false, false);
+    const self_off_changed = try foldSelfOffsetStores(arena, root_list, null, null, is_64);
+    const mem_changed = try forwardAndEliminateMemBlock(gpa, arena, root_list, &active, null, null, false, false);
     return self_off_changed or mem_changed;
 }
 
@@ -3880,28 +4211,28 @@ fn sliceTouchesLocal(slice: []const Instr, local_idx: u32) bool {
     return false;
 }
 
-fn matchSelfOffsetUpdate(items: []const Instr, idx: usize) ?struct { base_local: u32, offset: u64 } {
+fn matchSelfOffsetUpdate(items: []const Instr, idx: usize, is_64: bool) ?struct { base_local: u32, offset: u64 } {
     if (idx + 3 >= items.len) return null;
     if (items[idx + 3] != .local_set) return null;
     const b = items[idx + 3].local_set;
     if (items[idx + 2] != .numeric_op) return null;
     const op = items[idx + 2].numeric_op;
-    if (op == 0x6a) {
-        if (items[idx] == .local_get and items[idx].local_get == b and
-            items[idx + 1] == .i32_const and items[idx + 1].i32_const >= 0 and items[idx + 1].i32_const <= 65536)
-        {
-            return .{ .base_local = b, .offset = @intCast(items[idx + 1].i32_const) };
+    if (op == ptrAddOp(is_64)) {
+        if (items[idx] == .local_get and items[idx].local_get == b) {
+            if (matchPtrConst(items[idx + 1], is_64)) |c| {
+                if (c >= 0 and c <= 65536) return .{ .base_local = b, .offset = @intCast(c) };
+            }
         }
-        if (items[idx + 1] == .local_get and items[idx + 1].local_get == b and
-            items[idx] == .i32_const and items[idx].i32_const >= 0 and items[idx].i32_const <= 65536)
-        {
-            return .{ .base_local = b, .offset = @intCast(items[idx].i32_const) };
+        if (items[idx + 1] == .local_get and items[idx + 1].local_get == b) {
+            if (matchPtrConst(items[idx], is_64)) |c| {
+                if (c >= 0 and c <= 65536) return .{ .base_local = b, .offset = @intCast(c) };
+            }
         }
-    } else if (op == 0x6b) {
-        if (items[idx] == .local_get and items[idx].local_get == b and
-            items[idx + 1] == .i32_const and items[idx + 1].i32_const <= 0 and items[idx + 1].i32_const >= -65536)
-        {
-            return .{ .base_local = b, .offset = @intCast(-@as(i64, items[idx + 1].i32_const)) };
+    } else if (op == ptrSubOp(is_64)) {
+        if (items[idx] == .local_get and items[idx].local_get == b) {
+            if (matchPtrConst(items[idx + 1], is_64)) |c| {
+                if (c <= 0 and c >= -65536) return .{ .base_local = b, .offset = @intCast(-c) };
+            }
         }
     }
     return null;
@@ -3913,13 +4244,14 @@ fn foldSelfOffsetStoresInBlock(
     ancestors: []const SelfOffsetAncestor,
     protected_fp: ?u32,
     protected_sp: ?u32,
+    is_64: bool,
 ) Error!bool {
     var changed = false;
     var any_nop = false;
     const items = list.items;
     var i: usize = 0;
     while (i + 3 < items.len) {
-        if (matchSelfOffsetUpdate(items, i)) |upd| {
+        if (matchSelfOffsetUpdate(items, i, is_64)) |upd| {
             const b = upd.base_local;
             const k_off = upd.offset;
             if ((protected_fp == null or b != protected_fp.?) and (protected_sp == null or b != protected_sp.?)) {
@@ -4052,7 +4384,7 @@ fn foldSelfOffsetStoresInBlock(
                         .kind = .block,
                         .after_slice = list.items[idx + 1 ..],
                     };
-                    if (try foldSelfOffsetStoresInBlock(arena, &b.body, next_anc[0 .. ancestors.len + 1], protected_fp, protected_sp)) {
+                    if (try foldSelfOffsetStoresInBlock(arena, &b.body, next_anc[0 .. ancestors.len + 1], protected_fp, protected_sp, is_64)) {
                         changed = true;
                     }
                 },
@@ -4064,7 +4396,7 @@ fn foldSelfOffsetStoresInBlock(
                         .after_slice = list.items[idx + 1 ..],
                         .loop_slice = lp.body.items,
                     };
-                    if (try foldSelfOffsetStoresInBlock(arena, &lp.body, next_anc[0 .. ancestors.len + 1], protected_fp, protected_sp)) {
+                    if (try foldSelfOffsetStoresInBlock(arena, &lp.body, next_anc[0 .. ancestors.len + 1], protected_fp, protected_sp, is_64)) {
                         changed = true;
                     }
                 },
@@ -4075,11 +4407,11 @@ fn foldSelfOffsetStoresInBlock(
                         .kind = .if_,
                         .after_slice = list.items[idx + 1 ..],
                     };
-                    if (try foldSelfOffsetStoresInBlock(arena, &if_inst.then_body, next_anc[0 .. ancestors.len + 1], protected_fp, protected_sp)) {
+                    if (try foldSelfOffsetStoresInBlock(arena, &if_inst.then_body, next_anc[0 .. ancestors.len + 1], protected_fp, protected_sp, is_64)) {
                         changed = true;
                     }
                     if (if_inst.has_else) {
-                        if (try foldSelfOffsetStoresInBlock(arena, &if_inst.else_body, next_anc[0 .. ancestors.len + 1], protected_fp, protected_sp)) {
+                        if (try foldSelfOffsetStoresInBlock(arena, &if_inst.else_body, next_anc[0 .. ancestors.len + 1], protected_fp, protected_sp, is_64)) {
                             changed = true;
                         }
                     }
@@ -4097,8 +4429,9 @@ fn foldSelfOffsetStores(
     list: *InstrList,
     protected_fp: ?u32,
     protected_sp: ?u32,
+    is_64: bool,
 ) Error!bool {
-    return foldSelfOffsetStoresInBlock(arena, list, &.{}, protected_fp, protected_sp);
+    return foldSelfOffsetStoresInBlock(arena, list, &.{}, protected_fp, protected_sp, is_64);
 }
 
 fn moduleUsesSimd(module: *const Mod.Module) bool {
@@ -4521,11 +4854,12 @@ fn coalesceConstantStores(
     module: *const Mod.Module,
     root_list: *InstrList,
     is_post_inline: bool,
+    is_64: bool,
     has_simd_cache: *?bool,
 ) Error!bool {
     var skip_local: ?u32 = null;
     if (!is_post_inline) {
-        if (detectShadowStackFrame(root_list.items)) |frame| {
+        if (detectShadowStackFrame(root_list.items, is_64)) |frame| {
             if (sliceHasDirectCall(root_list.items[frame.body_start..frame.body_end])) {
                 skip_local = frame.fp;
             }
@@ -4973,10 +5307,11 @@ fn hoistLoopInvariantCode(
     func: *Mod.Func,
     root_list: *InstrList,
     optimize_mode: OptimizeMode,
+    is_64: bool,
 ) Error!bool {
     _ = optimize_mode;
     var non_escaping_fp: ?u32 = null;
-    if (detectShadowStackFrame(root_list.items)) |frame| {
+    if (detectShadowStackFrame(root_list.items, is_64)) |frame| {
         const body_slice = root_list.items[frame.body_start..frame.body_end];
         if (checkFpNeverEscapesToCallOrMem(body_slice, frame.fp, frame.has_epilogue)) {
             non_escaping_fp = frame.fp;
@@ -5045,11 +5380,14 @@ fn collectModifiedLocals(
 }
 
 fn simplifyLocalsBlock(
+    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     list: *InstrList,
     bindings: *std.AutoHashMapUnmanaged(u32, Instr),
+    local_last_mod: []u32,
+    mod_seq: *u32,
     optimize_mode: OptimizeMode,
-    initial_reads: *const std.AutoHashMapUnmanaged(u32, u32),
+    initial_reads: []const u32,
 ) Error!bool {
     var changed = false;
     var out: InstrList = .empty;
@@ -5078,6 +5416,8 @@ fn simplifyLocalsBlock(
                 continue;
             },
             .local_set => |x| {
+                mod_seq.* += 1;
+                if (x < local_last_mod.len) local_last_mod[x] = mod_seq.*;
                 if (out.items.len > 0 and out.items[out.items.len - 1] == .local_get and out.items[out.items.len - 1].local_get == x) {
                     _ = out.pop();
                     changed = true;
@@ -5115,17 +5455,20 @@ fn simplifyLocalsBlock(
                 }
                 invalidateLocal(bindings, x);
                 if (producer) |prod| {
+                    const reads = if (x < initial_reads.len) initial_reads[x] else 0;
                     const allow_bind = !(optimize_mode == .small and
                         isLargeConstantInstr(prod) and
-                        (initial_reads.get(x) orelse 0) > 1);
+                        reads > 1);
                     if (allow_bind) {
-                        bindings.put(arena, x, prod) catch return error.OutOfMemory;
+                        bindings.put(gpa, x, prod) catch return error.OutOfMemory;
                     }
                 }
                 out.append(arena, inst) catch return error.OutOfMemory;
                 continue;
             },
             .local_tee => |x| {
+                mod_seq.* += 1;
+                if (x < local_last_mod.len) local_last_mod[x] = mod_seq.*;
                 if (out.items.len > 0 and out.items[out.items.len - 1] == .local_get and out.items[out.items.len - 1].local_get == x) {
                     changed = true;
                     continue;
@@ -5133,14 +5476,15 @@ fn simplifyLocalsBlock(
                 invalidateLocal(bindings, x);
                 if (out.items.len > 0 and isPropagatableInstr(out.items[out.items.len - 1])) {
                     const prev = out.items[out.items.len - 1];
+                    const reads = if (x < initial_reads.len) initial_reads[x] else 0;
                     const ok = switch (prev) {
                         .local_get => |src| src != x,
                         else => !(optimize_mode == .small and
                             isLargeConstantInstr(prev) and
-                            (initial_reads.get(x) orelse 0) > 1),
+                            reads > 1),
                     };
                     if (ok) {
-                        bindings.put(arena, x, prev) catch return error.OutOfMemory;
+                        bindings.put(gpa, x, prev) catch return error.OutOfMemory;
                     }
                 }
                 out.append(arena, inst) catch return error.OutOfMemory;
@@ -5148,51 +5492,62 @@ fn simplifyLocalsBlock(
             },
             .block => |b_in| {
                 var b = b_in;
-                var blk_bindings = bindings.clone(arena) catch return error.OutOfMemory;
-                if (try simplifyLocalsBlock(arena, &b.body, &blk_bindings, optimize_mode, initial_reads)) changed = true;
-                var modified: std.AutoHashMapUnmanaged(u32, void) = .empty;
-                try collectModifiedLocals(&b.body, arena, &modified);
-                var mod_it = modified.keyIterator();
-                while (mod_it.next()) |k| {
-                    invalidateLocal(bindings, k.*);
+                var blk_bindings: std.AutoHashMapUnmanaged(u32, Instr) = if (bindings.count() > 0)
+                    bindings.clone(gpa) catch return error.OutOfMemory
+                else
+                    .empty;
+                defer blk_bindings.deinit(gpa);
+                const entry_seq = mod_seq.*;
+                if (try simplifyLocalsBlock(gpa, arena, &b.body, &blk_bindings, local_last_mod, mod_seq, optimize_mode, initial_reads)) changed = true;
+                if (bindings.count() > 0 and mod_seq.* > entry_seq) {
+                    invalidateBindingsModifiedSince(bindings, local_last_mod, entry_seq);
                 }
                 out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
                 continue;
             },
             .if_ => |if_in| {
                 var if_inst = if_in;
-                var then_bindings = bindings.clone(arena) catch return error.OutOfMemory;
-                if (try simplifyLocalsBlock(arena, &if_inst.then_body, &then_bindings, optimize_mode, initial_reads)) changed = true;
-                if (if_inst.has_else) {
-                    var else_bindings = bindings.clone(arena) catch return error.OutOfMemory;
-                    if (try simplifyLocalsBlock(arena, &if_inst.else_body, &else_bindings, optimize_mode, initial_reads)) changed = true;
+                const entry_seq = mod_seq.*;
+                {
+                    var then_bindings: std.AutoHashMapUnmanaged(u32, Instr) = if (bindings.count() > 0)
+                        bindings.clone(gpa) catch return error.OutOfMemory
+                    else
+                        .empty;
+                    defer then_bindings.deinit(gpa);
+                    if (try simplifyLocalsBlock(gpa, arena, &if_inst.then_body, &then_bindings, local_last_mod, mod_seq, optimize_mode, initial_reads)) changed = true;
                 }
-                var modified: std.AutoHashMapUnmanaged(u32, void) = .empty;
-                try collectModifiedLocals(&if_inst.then_body, arena, &modified);
                 if (if_inst.has_else) {
-                    try collectModifiedLocals(&if_inst.else_body, arena, &modified);
+                    var else_bindings: std.AutoHashMapUnmanaged(u32, Instr) = if (bindings.count() > 0)
+                        bindings.clone(gpa) catch return error.OutOfMemory
+                    else
+                        .empty;
+                    defer else_bindings.deinit(gpa);
+                    if (try simplifyLocalsBlock(gpa, arena, &if_inst.else_body, &else_bindings, local_last_mod, mod_seq, optimize_mode, initial_reads)) changed = true;
                 }
-                var mod_it = modified.keyIterator();
-                while (mod_it.next()) |k| {
-                    invalidateLocal(bindings, k.*);
+                if (bindings.count() > 0 and mod_seq.* > entry_seq) {
+                    invalidateBindingsModifiedSince(bindings, local_last_mod, entry_seq);
                 }
                 out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
                 continue;
             },
             .loop => |lp_in| {
                 var lp = lp_in;
-                var modified: std.AutoHashMapUnmanaged(u32, void) = .empty;
-                try collectModifiedLocals(&lp.body, arena, &modified);
-                var mod_it = modified.keyIterator();
-                while (mod_it.next()) |k| {
-                    invalidateLocal(bindings, k.*);
+                if (bindings.count() > 0) {
+                    var modified: std.AutoHashMapUnmanaged(u32, void) = .empty;
+                    defer modified.deinit(gpa);
+                    try collectModifiedLocals(&lp.body, gpa, &modified);
+                    var mod_it = modified.keyIterator();
+                    while (mod_it.next()) |k| {
+                        invalidateLocal(bindings, k.*);
+                        if (bindings.count() == 0) break;
+                    }
                 }
-                var lp_bindings = bindings.clone(arena) catch return error.OutOfMemory;
-                if (try simplifyLocalsBlock(arena, &lp.body, &lp_bindings, optimize_mode, initial_reads)) changed = true;
-                var mod_it2 = modified.keyIterator();
-                while (mod_it2.next()) |k| {
-                    invalidateLocal(bindings, k.*);
-                }
+                var lp_bindings: std.AutoHashMapUnmanaged(u32, Instr) = if (bindings.count() > 0)
+                    bindings.clone(gpa) catch return error.OutOfMemory
+                else
+                    .empty;
+                defer lp_bindings.deinit(gpa);
+                if (try simplifyLocalsBlock(gpa, arena, &lp.body, &lp_bindings, local_last_mod, mod_seq, optimize_mode, initial_reads)) changed = true;
                 out.append(arena, .{ .loop = lp }) catch return error.OutOfMemory;
                 continue;
             },
@@ -5210,25 +5565,30 @@ fn simplifyLocalsBlock(
     return changed;
 }
 
-fn countLocalReads(
-    list: *const InstrList,
-    arena: std.mem.Allocator,
-    read_counts: *std.AutoHashMapUnmanaged(u32, u32),
-) Error!void {
-    for (list.items) |inst| {
-        switch (inst) {
-            .local_get => |x| {
-                const gop = read_counts.getOrPutValue(arena, x, 0) catch return error.OutOfMemory;
-                gop.value_ptr.* += 1;
-            },
-            .block => |*b| try countLocalReads(&b.body, arena, read_counts),
-            .loop => |*l| try countLocalReads(&l.body, arena, read_counts),
-            .if_ => |*i| {
-                try countLocalReads(&i.then_body, arena, read_counts);
-                if (i.has_else) try countLocalReads(&i.else_body, arena, read_counts);
-            },
-            else => {},
+fn invalidateBindingsModifiedSince(
+    bindings: *std.AutoHashMapUnmanaged(u32, Instr),
+    local_last_mod: []const u32,
+    entry_seq: u32,
+) void {
+    var rm_buf: [64]u32 = undefined;
+    while (true) {
+        var rm_len: usize = 0;
+        var it = bindings.iterator();
+        while (it.next()) |entry| {
+            const k = entry.key_ptr.*;
+            const v = entry.value_ptr.*;
+            const k_mod = k >= local_last_mod.len or local_last_mod[k] > entry_seq;
+            const v_mod = v == .local_get and (v.local_get >= local_last_mod.len or local_last_mod[v.local_get] > entry_seq);
+            if (k_mod or v_mod) {
+                rm_buf[rm_len] = k;
+                rm_len += 1;
+                if (rm_len == rm_buf.len) break;
+            }
         }
+        for (rm_buf[0..rm_len]) |k| {
+            _ = bindings.remove(k);
+        }
+        if (rm_len < rm_buf.len) break;
     }
 }
 
@@ -5272,14 +5632,15 @@ fn tryPopPureSingleValueExpr(out: *InstrList) bool {
 }
 
 fn eliminateOverwrittenLocalStores(
-    arena: std.mem.Allocator,
+    state_buf: []u8,
     list: *InstrList,
     is_root: bool,
-) Error!bool {
+) bool {
     var changed = false;
     var exit_below = is_root;
-    var live: std.AutoHashMapUnmanaged(u32, void) = .empty;
-    var overwritten: std.AutoHashMapUnmanaged(u32, void) = .empty;
+    // Use generation stamps in `state_buf`? No, a single `[]u8` bitmask (`1` = live, `2` = overwritten)
+    // cleared only on control-flow resets is tiny and avoids hash maps entirely; reset via `@memset`.
+    @memset(state_buf, 0);
 
     var i: usize = list.items.len;
     while (i > 0) {
@@ -5287,62 +5648,55 @@ fn eliminateOverwrittenLocalStores(
         switch (list.items[i]) {
             .unreachable_, .return_, .return_call, .return_call_indirect => {
                 exit_below = true;
-                live.clearRetainingCapacity();
-                overwritten.clearRetainingCapacity();
+                @memset(state_buf, 0);
             },
             .br, .br_if, .br_table => {
                 exit_below = false;
-                live.clearRetainingCapacity();
-                overwritten.clearRetainingCapacity();
+                @memset(state_buf, 0);
             },
             .block => |*b| {
-                if (try eliminateOverwrittenLocalStores(arena, &b.body, false)) changed = true;
+                if (eliminateOverwrittenLocalStores(state_buf, &b.body, false)) changed = true;
                 exit_below = false;
-                live.clearRetainingCapacity();
-                overwritten.clearRetainingCapacity();
+                @memset(state_buf, 0);
             },
             .loop => |*l| {
-                if (try eliminateOverwrittenLocalStores(arena, &l.body, false)) changed = true;
+                if (eliminateOverwrittenLocalStores(state_buf, &l.body, false)) changed = true;
                 exit_below = false;
-                live.clearRetainingCapacity();
-                overwritten.clearRetainingCapacity();
+                @memset(state_buf, 0);
             },
             .if_ => |*if_inst| {
-                if (try eliminateOverwrittenLocalStores(arena, &if_inst.then_body, false)) changed = true;
-                if (if_inst.has_else and try eliminateOverwrittenLocalStores(arena, &if_inst.else_body, false)) changed = true;
+                if (eliminateOverwrittenLocalStores(state_buf, &if_inst.then_body, false)) changed = true;
+                if (if_inst.has_else and eliminateOverwrittenLocalStores(state_buf, &if_inst.else_body, false)) changed = true;
                 exit_below = false;
-                live.clearRetainingCapacity();
-                overwritten.clearRetainingCapacity();
+                @memset(state_buf, 0);
             },
             .local_get => |x| {
-                if (exit_below) {
-                    live.put(arena, x, {}) catch return error.OutOfMemory;
-                } else {
-                    _ = overwritten.remove(x);
+                if (x < state_buf.len) {
+                    if (exit_below) {
+                        state_buf[x] = 1;
+                    } else {
+                        state_buf[x] = 0;
+                    }
                 }
             },
             .local_set => |x| {
-                const is_dead = if (exit_below) !live.contains(x) else overwritten.contains(x);
-                if (is_dead) {
-                    list.items[i] = .{ .local_set = types.invalid_index };
-                    changed = true;
-                }
-                if (exit_below) {
-                    _ = live.remove(x);
-                } else {
-                    overwritten.put(arena, x, {}) catch return error.OutOfMemory;
+                if (x < state_buf.len) {
+                    const is_dead = if (exit_below) state_buf[x] == 0 else state_buf[x] == 2;
+                    if (is_dead) {
+                        list.items[i] = .{ .local_set = types.invalid_index };
+                        changed = true;
+                    }
+                    state_buf[x] = if (exit_below) 0 else 2;
                 }
             },
             .local_tee => |x| {
-                const is_dead = if (exit_below) !live.contains(x) else overwritten.contains(x);
-                if (is_dead) {
-                    list.items[i] = .nop;
-                    changed = true;
-                }
-                if (exit_below) {
-                    _ = live.remove(x);
-                } else {
-                    overwritten.put(arena, x, {}) catch return error.OutOfMemory;
+                if (x < state_buf.len) {
+                    const is_dead = if (exit_below) state_buf[x] == 0 else state_buf[x] == 2;
+                    if (is_dead) {
+                        list.items[i] = .nop;
+                        changed = true;
+                    }
+                    state_buf[x] = if (exit_below) 0 else 2;
                 }
             },
             else => {},
@@ -5355,7 +5709,7 @@ fn eliminateOverwrittenLocalStores(
 fn eliminateDeadLocalStores(
     arena: std.mem.Allocator,
     list: *InstrList,
-    read_counts: *const std.AutoHashMapUnmanaged(u32, u32),
+    read_counts: []const u32,
 ) Error!bool {
     var changed = false;
     var out: InstrList = .empty;
@@ -5368,14 +5722,16 @@ fn eliminateDeadLocalStores(
                 continue;
             },
             .local_tee => |x| {
-                if ((read_counts.get(x) orelse 0) == 0) {
+                const reads = if (x < read_counts.len) read_counts[x] else 0;
+                if (reads == 0) {
                     changed = true;
                     continue;
                 }
                 out.append(arena, inst) catch return error.OutOfMemory;
             },
             .local_set => |x| {
-                if (x == types.invalid_index or (read_counts.get(x) orelse 0) == 0) {
+                const reads = if (x < read_counts.len) read_counts[x] else 0;
+                if (x == types.invalid_index or reads == 0) {
                     if (!tryPopPureSingleValueExpr(&out)) {
                         out.append(arena, .{ .raw = &[_]u8{0x1a} }) catch return error.OutOfMemory;
                     }
@@ -5538,24 +5894,44 @@ fn unstackMultiParamLocalSets(arena: std.mem.Allocator, list: *InstrList) Error!
 }
 
 fn simplifyLocals(
+    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
+    module: *const Mod.Module,
+    func: *const Mod.Func,
     root_list: *InstrList,
     optimize_mode: OptimizeMode,
 ) Error!bool {
     var changed = try unstackMultiParamLocalSets(arena, root_list);
-    var initial_reads: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-    if (optimize_mode == .small) {
-        try countLocalReads(root_list, arena, &initial_reads);
+    const param_count: usize = if (getFuncSignature(module, func)) |sig| sig.params.len else 0;
+    const total_locals: usize = param_count + func.local_types.items.len;
+
+    const read_counts: []u32 = if (total_locals > 0) gpa.alloc(u32, total_locals) catch return error.OutOfMemory else &.{};
+    defer if (total_locals > 0) gpa.free(read_counts);
+    if (optimize_mode == .small and total_locals > 0) {
+        @memset(read_counts, 0);
+        countLocalReadsInSlice(root_list.items, read_counts);
     }
+
+    const local_last_mod: []u32 = if (total_locals > 0) gpa.alloc(u32, total_locals) catch return error.OutOfMemory else &.{};
+    defer if (total_locals > 0) gpa.free(local_last_mod);
+    if (total_locals > 0) @memset(local_last_mod, 0);
+
+    var mod_seq: u32 = 0;
     var bindings: std.AutoHashMapUnmanaged(u32, Instr) = .empty;
-    if (try simplifyLocalsBlock(arena, root_list, &bindings, optimize_mode, &initial_reads)) changed = true;
+    defer bindings.deinit(gpa);
+    if (try simplifyLocalsBlock(gpa, arena, root_list, &bindings, local_last_mod, &mod_seq, optimize_mode, read_counts)) changed = true;
+
+    const state_buf: []u8 = if (total_locals > 0) gpa.alloc(u8, total_locals) catch return error.OutOfMemory else &.{};
+    defer if (total_locals > 0) gpa.free(state_buf);
 
     while (true) {
         var step_changed = false;
-        if (try eliminateOverwrittenLocalStores(arena, root_list, true)) step_changed = true;
-        var read_counts: std.AutoHashMapUnmanaged(u32, u32) = .empty;
-        try countLocalReads(root_list, arena, &read_counts);
-        if (try eliminateDeadLocalStores(arena, root_list, &read_counts)) step_changed = true;
+        if (total_locals > 0 and eliminateOverwrittenLocalStores(state_buf, root_list, true)) step_changed = true;
+        if (total_locals > 0) {
+            @memset(read_counts, 0);
+            countLocalReadsInSlice(root_list.items, read_counts);
+        }
+        if (try eliminateDeadLocalStores(arena, root_list, read_counts)) step_changed = true;
         if (step_changed) {
             changed = true;
         } else {
@@ -8101,8 +8477,9 @@ fn inlineTrivialFunctions(
 
         const caller_sig = getFuncSignature(module, func) orelse continue;
         const caller_param_count: u32 = @intCast(caller_sig.params.len);
-        const can_inline_leaves = (optimize_mode == .small) or
+        const can_inline_full_leaves = (optimize_mode == .small) or
             (func.code_bytes.len <= 16384 and func.local_types.items.len <= 512);
+        const can_inline_tiny_leaves = func.local_types.items.len <= 4096;
 
         // Check whether this non-trivial function calls any trivial function.
         var has_trivial_call = false;
@@ -8115,9 +8492,13 @@ fn inlineTrivialFunctions(
                     const callee = readU32(bytes, &pos) catch return error.InvalidInput;
                     if (callee != i and callee >= module.num_func_imports and callee < num_funcs) {
                         switch (trivials[callee]) {
-                            .leaf => if (can_inline_leaves) {
-                                has_trivial_call = true;
-                                break;
+                            .leaf => |leaf| {
+                                const is_tiny = leaf.inner_calls_count == 0 and !leaf.uses_global_op and
+                                    leaf.op_count <= 25 and leaf.body_bytes.len <= 80;
+                                if (can_inline_full_leaves or (can_inline_tiny_leaves and is_tiny)) {
+                                    has_trivial_call = true;
+                                    break;
+                                }
                             },
                             .forward => {
                                 has_trivial_call = true;
@@ -8150,9 +8531,12 @@ fn inlineTrivialFunctions(
                         .leaf => |*leaf| {
                             const extra_result_locals: usize = if (leaf.needs_result_block and leaf.result_count > 1) leaf.result_count else 0;
                             const needed_locals: usize = (leaf.param_count - leaf.prefix_params) + leaf.local_count + extra_result_locals;
+                            const is_tiny = leaf.inner_calls_count == 0 and !leaf.uses_global_op and
+                                leaf.op_count <= 25 and leaf.body_bytes.len <= 80;
                             const can_inline_site = switch (optimize_mode) {
                                 .small => func.local_types.items.len + needed_locals <= 4096,
-                                .fast => out.items.len + (bytes.len - pos) <= 16384 and func.local_types.items.len + needed_locals <= 512,
+                                .fast => (out.items.len + (bytes.len - pos) <= 16384 and func.local_types.items.len + needed_locals <= 512) or
+                                    (is_tiny and func.local_types.items.len + needed_locals <= 4096),
                             };
                             if (can_inline_site) {
                                 var local_map: [max_inline_total_locals]u32 = undefined;
@@ -13370,4 +13754,137 @@ test "Optimizer: eliminates overwritten local stores on reused locals and pops p
     // leaving `local.get 1; i32.const -1 (0x7f); i32.add; end` (or `i32.const 1; i32.sub`) with 0 locals!
     try testing.expectEqual(@as(usize, 0), opt_mod.funcs.items[0].local_types.items.len);
     try testing.expect(opt_mod.funcs.items[0].code_bytes.len <= 8);
+}
+
+test "Optimizer: memory64 (wasm64) shadow-stack SROA and derived pointer offset folding" {
+    const allocator = testing.allocator;
+
+    var mod = Mod.Module.init(allocator);
+    defer mod.deinit();
+
+    // 64-bit linear memory (`memory64`) + i64 `__stack_pointer` global 0.
+    try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1, .is_64 = true } } });
+    try mod.globals.append(allocator, .{
+        .type = .{ .val_type = .i64, .mutability = .mutable },
+        .init_expr_bytes = &[_]u8{ 0x42, 0x80, 0x80, 0x04 }, // i64.const 65536
+    });
+
+    // (param i64 i64) -> (result i64)
+    try mod.module_types.append(allocator, .{ .func_type = .{
+        .params = try allocator.dupe(types.ValType, &.{ .i64, .i64 }),
+        .results = try allocator.dupe(types.ValType, &.{.i64}),
+    } });
+    try mod.type_meta.append(allocator, .{});
+
+    // wasm64 shadow-stack frame (16 bytes), derived pointer `local 3 = fp + 8`,
+    // two i64 slots stored & loaded back, then frame restored:
+    const f0_code = [_]u8{
+        0x23, 0x00, // global.get 0 (__stack_pointer: i64)
+        0x42, 0x10, // i64.const 16
+        0x7d, // i64.sub
+        0x22, 0x02, // local.tee 2 (fp)
+        0x24, 0x00, // global.set 0
+        0x20, 0x02, // local.get fp
+        0x20, 0x00, // local.get p0
+        0x37, 0x03, 0x00, // i64.store align=3 offset=0
+        0x20, 0x02, // local.get fp
+        0x42, 0x08, // i64.const 8
+        0x7c, // i64.add
+        0x21, 0x03, // local.set 3 (derived ptr = fp + 8)
+        0x20, 0x03, // local.get 3
+        0x20, 0x01, // local.get p1
+        0x37, 0x03, 0x00, // i64.store align=3 offset=0
+        0x20, 0x02, // local.get fp
+        0x29, 0x03, 0x00, // i64.load align=3 offset=0
+        0x20, 0x03, // local.get 3
+        0x29, 0x03, 0x00, // i64.load align=3 offset=0
+        0x7c, // i64.add
+        0x21, 0x04, // local.set 4 (res)
+        0x20, 0x04, // local.get 4 (return value pushed before epilogue, matching stage2_wasm)
+        0x20, 0x02, // local.get fp
+        0x42, 0x10, // i64.const 16
+        0x7c, // i64.add
+        0x24, 0x00, // global.set 0
+        0x0f, // return
+        0x0b, // end
+    };
+    var f0 = Mod.Func{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &f0_code };
+    try f0.local_types.appendSlice(allocator, &[_]types.ValType{ .i64, .i64, .i64 });
+    try mod.funcs.append(allocator, f0);
+    try mod.exports.append(allocator, .{ .name = "sum64", .kind = .func, .var_ = .{ .index = 0 } });
+
+    const wasm = try writer.writeModule(allocator, &mod);
+    defer allocator.free(wasm);
+    const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+    defer allocator.free(opt);
+    var opt_mod = try reader.readModule(allocator, opt);
+    defer opt_mod.deinit();
+
+    // Entire wasm64 shadow-stack frame and both memory slots must scalarize away,
+    // collapsing to `local.get 0; local.get 1; i64.add; return; end`.
+    const expected = [_]u8{ 0x20, 0x00, 0x20, 0x01, 0x7c, 0x0f, 0x0b };
+    try testing.expectEqualSlices(u8, &expected, opt_mod.funcs.items[0].code_bytes);
+    try testing.expectEqual(@as(usize, 0), opt_mod.funcs.items[0].local_types.items.len);
+}
+
+test "Optimizer: .fast mode inlines tiny leaf helpers into large (>16KB) callers" {
+    const allocator = testing.allocator;
+
+    var mod = Mod.Module.init(allocator);
+    defer mod.deinit();
+
+    try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+    // type 0: (param i32) -> (result i32)
+    try mod.module_types.append(allocator, .{ .func_type = .{
+        .params = try allocator.dupe(types.ValType, &.{.i32}),
+        .results = try allocator.dupe(types.ValType, &.{.i32}),
+    } });
+    try mod.type_meta.append(allocator, .{});
+
+    // Callee (func 0): tiny early-return leaf (FuelBudget.consume shape: 39 bytes, 16 ops)
+    const leaf_code = [_]u8{
+        0x02, 0x40, // block
+        0x20, 0x00, // local.get 0
+        0x28, 0x02, 0x00, // i32.load
+        0x45, // i32.eqz
+        0x0d, 0x00, // br_if 0
+        0x20, 0x00, // local.get 0
+        0x20, 0x00, // local.get 0
+        0x28, 0x02, 0x00, // i32.load
+        0x41, 0x01, // i32.const 1
+        0x6b, // i32.sub
+        0x36, 0x02, 0x00, // i32.store
+        0x41, 0x00, // i32.const 0
+        0x0f, // return
+        0x0b, // end
+        0x41, 0x01, // i32.const 1
+        0x0b, // end
+    };
+    try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &leaf_code });
+
+    // Caller (func 1): > 16 KB body with non-foldable `local.get 0; i32.load; drop` padding
+    // plus a call to `func 0`.
+    var caller_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer caller_buf.deinit(allocator);
+    for (0..2800) |_| {
+        // `local.get 0; i32.load align=2 offset=4; drop` (6 bytes x 2800 = 16,800 bytes > 16 KB)
+        try caller_buf.appendSlice(allocator, &[_]u8{ 0x20, 0x00, 0x28, 0x02, 0x04, 0x1a });
+    }
+    try caller_buf.appendSlice(allocator, &[_]u8{
+        0x20, 0x00, // local.get 0
+        0x10, 0x00, // call 0 (tiny leaf)
+        0x0b, // end
+    });
+    try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = caller_buf.items });
+    try mod.exports.append(allocator, .{ .name = "big_caller", .kind = .func, .var_ = .{ .index = 1 } });
+
+    const wasm = try writer.writeModule(allocator, &mod);
+    defer allocator.free(wasm);
+    const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+    defer allocator.free(opt);
+    var opt_mod = try reader.readModule(allocator, opt);
+    defer opt_mod.deinit();
+
+    // `func 0` must be inlined into the >16KB caller and dead-stripped, leaving 1 function.
+    try testing.expectEqual(@as(usize, 1), opt_mod.funcs.items.len);
 }
