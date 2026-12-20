@@ -3321,7 +3321,8 @@ fn scalarizeShadowStackSlots(
     // Promote in deterministic (offset, size) order while preserving `wide_alias_target` indices.
     const order = arena.alloc(usize, slots.items.len) catch return error.OutOfMemory;
     for (order, 0..) |*o, idx| o.* = idx;
-    std.mem.sort(usize, order, slots.items, struct {
+    const slot_items: []const ScalarSlotCand = slots.items;
+    std.mem.sort(usize, order, slot_items, struct {
         fn lessThan(items: []const ScalarSlotCand, a: usize, b: usize) bool {
             if (items[a].offset != items[b].offset) return items[a].offset < items[b].offset;
             return items[a].size < items[b].size;
