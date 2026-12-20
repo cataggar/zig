@@ -1171,6 +1171,37 @@ fn generateInner(cg: *CodeGen, any_returns: bool) InnerError!Mir {
     cg.initial_stack_value = try cg.ensureAllocLocal(Type.usize);
     defer assert(cg.branches.items.len == 0);
     try cg.analyzeSroa(cg.air.getMainBody());
+    // Reserve a disjoint shadow-stack scratch region at offset 0 for `call_copy_args`
+    // temporaries so dead-after-call read-only argument copies never share frame offsets
+    // with user allocas (or unwritten union padding) across disjoint switch arms.
+    if (cg.call_copy_args.count() > 0) {
+        var max_region: u32 = 0;
+        var max_align: Alignment = .@"1";
+        var it = cg.call_copy_args.iterator();
+        while (it.next()) |entry| {
+            const call = cg.air.unwrapCall(entry.key_ptr.*);
+            const mask = entry.value_ptr.*;
+            var cursor: u32 = 0;
+            for (call.args, 0..) |arg, arg_i| {
+                if (arg_i >= 32 or (mask & (@as(u32, 1) << @intCast(arg_i))) == 0) continue;
+                const arg_ty = cg.typeOf(arg);
+                if (!arg_ty.hasRuntimeBits(zcu)) continue;
+                const a_align = arg_ty.abiAlignment(zcu);
+                const a_size = std.math.cast(u32, arg_ty.abiSize(zcu)) orelse {
+                    return cg.fail("Type {f} with ABI size of {d} exceeds stack frame size", .{
+                        arg_ty.fmt(zcu), arg_ty.abiSize(zcu),
+                    });
+                };
+                max_align = max_align.max(a_align);
+                cursor = @intCast(a_align.forward(cursor));
+                cursor += a_size;
+            }
+            max_region = @max(max_region, cursor);
+        }
+        if (max_region > 0) {
+            _ = try cg.allocStackBytes(max_region, max_align);
+        }
+    }
     // Generate MIR for function body
     try cg.genBody(cg.air.getMainBody());
 
@@ -3405,6 +3436,7 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
     }
 
     const copy_arg_mask = cg.call_copy_args.get(inst) orelse 0;
+    var copy_arg_cursor: u32 = 0;
     var tail_indirect_idx: usize = 0;
     for (args, 0..) |arg, arg_i| {
         if (fn_info.is_var_args and arg_i >= fixed_arg_count) break;
@@ -3414,8 +3446,11 @@ fn airCall(cg: *CodeGen, inst: Air.Inst.Index, modifier: std.lang.CallModifier) 
 
         const arg_val = try cg.resolveInst(arg);
         if (arg_i < 32 and (copy_arg_mask & (@as(u32, 1) << @intCast(arg_i))) != 0) {
-            const stack_copy = try cg.allocStack(arg_ty);
+            const arg_align = arg_ty.abiAlignment(zcu);
             const arg_size = arg_ty.abiSize(zcu);
+            const copy_off: u32 = @intCast(arg_align.forward(copy_arg_cursor));
+            copy_arg_cursor = copy_off + @as(u32, @intCast(arg_size));
+            const stack_copy: WValue = .{ .stack_offset = .{ .value = copy_off } };
             if (arg_size >= 16 and (cg.target.cpu.has(.wasm, .bulk_memory) or cg.target.cpu.has(.wasm, .bulk_memory_opt))) {
                 try cg.emitWValue(stack_copy);
                 try cg.emitWValue(arg_val);

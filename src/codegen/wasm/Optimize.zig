@@ -1981,8 +1981,18 @@ fn Pass(comptime Inst: type) type {
                     out.items[len - 2].data.local == out.items[len - 1].data.local)
                 {
                     switch (inst.tag) {
-                        .i32_sub, .i32_xor, .i32_ne, .i32_lt_s, .i32_lt_u, .i32_gt_s, .i32_gt_u,
-                        .i64_ne, .i64_lt_s, .i64_lt_u, .i64_gt_s, .i64_gt_u,
+                        .i32_sub,
+                        .i32_xor,
+                        .i32_ne,
+                        .i32_lt_s,
+                        .i32_lt_u,
+                        .i32_gt_s,
+                        .i32_gt_u,
+                        .i64_ne,
+                        .i64_lt_s,
+                        .i64_lt_u,
+                        .i64_gt_s,
+                        .i64_gt_u,
                         => {
                             out.items.len = len - 1;
                             out.items[len - 2] = makeI32Const(0);
@@ -1996,8 +2006,16 @@ fn Pass(comptime Inst: type) type {
                             changed = true;
                             continue;
                         },
-                        .i32_eq, .i32_le_s, .i32_le_u, .i32_ge_s, .i32_ge_u,
-                        .i64_eq, .i64_le_s, .i64_le_u, .i64_ge_s, .i64_ge_u,
+                        .i32_eq,
+                        .i32_le_s,
+                        .i32_le_u,
+                        .i32_ge_s,
+                        .i32_ge_u,
+                        .i64_eq,
+                        .i64_le_s,
+                        .i64_le_u,
+                        .i64_ge_s,
+                        .i64_ge_u,
                         => {
                             out.items.len = len - 1;
                             out.items[len - 2] = makeI32Const(1);
@@ -2911,10 +2929,18 @@ fn Pass(comptime Inst: type) type {
                                     continue;
                                 }
                             },
-                            .i8x16_shl, .i8x16_shr_s, .i8x16_shr_u,
-                            .i16x8_shl, .i16x8_shr_s, .i16x8_shr_u,
-                            .i32x4_shl, .i32x4_shr_s, .i32x4_shr_u,
-                            .i64x2_shl, .i64x2_shr_s, .i64x2_shr_u,
+                            .i8x16_shl,
+                            .i8x16_shr_s,
+                            .i8x16_shr_u,
+                            .i16x8_shl,
+                            .i16x8_shr_s,
+                            .i16x8_shr_u,
+                            .i32x4_shl,
+                            .i32x4_shr_s,
+                            .i32x4_shr_u,
+                            .i64x2_shl,
+                            .i64x2_shr_s,
+                            .i64x2_shr_u,
                             => {
                                 const mask: u32 = switch (simd_op) {
                                     .i8x16_shl, .i8x16_shr_s, .i8x16_shr_u => 7,
@@ -4231,6 +4257,18 @@ fn Pass(comptime Inst: type) type {
                 changed = true;
             }
 
+            if (try threadTryGuardBlocks(gpa, current.items, scratch, mir_extra.items)) {
+                std.mem.swap(std.ArrayList(Inst), current, scratch);
+                changed = true;
+
+                if (try Self.eliminateDeadCode(gpa, current.items, scratch)) {
+                    std.mem.swap(std.ArrayList(Inst), current, scratch);
+                }
+                if (try simplifyBlocks(gpa, current.items, scratch, mir_extra)) {
+                    std.mem.swap(std.ArrayList(Inst), current, scratch);
+                }
+            }
+
             return changed;
         }
 
@@ -4336,9 +4374,9 @@ fn Pass(comptime Inst: type) type {
             defer gpa.free(matching_ends);
             @memset(matching_ends, std.math.maxInt(u32));
 
-            const has_br_to_self = try gpa.alloc(bool, insts.len);
-            defer gpa.free(has_br_to_self);
-            @memset(has_br_to_self, false);
+            const br_to_self_count = try gpa.alloc(u32, insts.len);
+            defer gpa.free(br_to_self_count);
+            @memset(br_to_self_count, 0);
 
             {
                 var stack: std.ArrayList(u32) = .empty;
@@ -4352,7 +4390,7 @@ fn Pass(comptime Inst: type) type {
                         .br, .br_if => {
                             const d = inst.data.label;
                             if (d < stack.items.len) {
-                                has_br_to_self[stack.items[stack.items.len - 1 - d]] = true;
+                                br_to_self_count[stack.items[stack.items.len - 1 - d]] +|= 1;
                             }
                         },
                         .br_table => {
@@ -4361,7 +4399,7 @@ fn Pass(comptime Inst: type) type {
                             const targets = mir_extra.items[payload + 1 ..][0..table_len];
                             for (targets) |d| {
                                 if (d < stack.items.len) {
-                                    has_br_to_self[stack.items[stack.items.len - 1 - d]] = true;
+                                    br_to_self_count[stack.items[stack.items.len - 1 - d]] +|= 1;
                                 }
                             }
                         },
@@ -4370,9 +4408,17 @@ fn Pass(comptime Inst: type) type {
                 }
             }
 
+            const skip_inst = try gpa.alloc(bool, insts.len);
+            defer gpa.free(skip_inst);
+            @memset(skip_inst, false);
+
             var changed = false;
             var i: usize = 0;
             while (i < insts.len) {
+                if (skip_inst[i]) {
+                    i += 1;
+                    continue;
+                }
                 const inst = insts[i];
                 if (inst.tag == .block) {
                     const end_idx = matching_ends[i];
@@ -4392,8 +4438,8 @@ fn Pass(comptime Inst: type) type {
                         }
 
                         // Pattern 2: `block` whose body has no branch targeting depth 0.
-                        if (!has_br_to_self[i] and
-                            (inst.data.block_type == .empty or !hasUnconditionalControlTransfer(body)))
+                        if (br_to_self_count[i] == 0 and
+                            (inst.data.block_type == .empty or !hasDepth0UnconditionalControlTransfer(body)))
                         {
                             const start_len = out.items.len;
                             try out.appendSlice(gpa, body);
@@ -4416,10 +4462,515 @@ fn Pass(comptime Inst: type) type {
                                 continue;
                             }
                         }
+
+                        // Pattern 4: Strip redundant trailing `br 0` at the end of a `block` when
+                        // the block's top-level stack height matches its result arity exactly.
+                        // If `br 0` was the only branch targeting this block, immediately inline it.
+                        if (prevNonDbgIndex(body, body.len)) |last_rel| {
+                            if (body[last_rel].tag == .br and body[last_rel].data.label == 0) {
+                                const expected_results: i32 = if (inst.data.block_type == .empty) 0 else 1;
+                                if (mirBlockEndsWithExactStack(
+                                    insts,
+                                    i + 1,
+                                    i + 1 + last_rel,
+                                    matching_ends,
+                                    mir_extra.items,
+                                    expected_results,
+                                )) {
+                                    if (br_to_self_count[i] == 1 and
+                                        (inst.data.block_type == .empty or !hasDepth0UnconditionalControlTransfer(body[0..last_rel])))
+                                    {
+                                        const start_len = out.items.len;
+                                        try out.appendSlice(gpa, body[0..last_rel]);
+                                        try out.appendSlice(gpa, body[last_rel + 1 ..]);
+                                        try decrementOuterBranches(gpa, out.items[start_len..], mir_extra, 0);
+                                        i = end_idx + 1;
+                                        changed = true;
+                                        continue;
+                                    }
+                                    skip_inst[i + 1 + last_rel] = true;
+                                    changed = true;
+                                }
+                            }
+                        }
                     }
                 }
 
                 try out.append(gpa, inst);
+                i += 1;
+            }
+
+            return changed;
+        }
+
+        fn mirBlockEndsWithExactStack(
+            insts: []const Inst,
+            start: usize,
+            end: usize,
+            matching_ends: []const u32,
+            mir_extra: []const u32,
+            expected_results: i32,
+        ) bool {
+            var height: i32 = 0;
+            var idx = start;
+            while (idx < end) : (idx += 1) {
+                const sub = insts[idx];
+                switch (sub.tag) {
+                    .dbg_line => continue,
+                    .block, .loop => {
+                        const sub_end = matching_ends[idx];
+                        if (sub_end == std.math.maxInt(u32) or sub_end >= end) return false;
+                        height += if (sub.data.block_type == .empty) @as(i32, 0) else 1;
+                        idx = sub_end;
+                    },
+                    .local_set, .global_set, .drop, .br_if => {
+                        if (height < 1) return false;
+                        height -= 1;
+                    },
+                    .i32_store,
+                    .i64_store,
+                    .f32_store,
+                    .f64_store,
+                    .i32_store8,
+                    .i32_store16,
+                    .i64_store8,
+                    .i64_store16,
+                    .i64_store32,
+                    => {
+                        if (height < 2) return false;
+                        height -= 2;
+                    },
+                    .misc_prefix => {
+                        const op: std.wasm.MiscOpcode = @fromBackingInt(mir_extra[sub.data.payload]);
+                        switch (op) {
+                            .memory_copy, .memory_fill => {
+                                if (height < 3) return false;
+                                height -= 3;
+                            },
+                            .i32_trunc_sat_f32_s,
+                            .i32_trunc_sat_f32_u,
+                            .i32_trunc_sat_f64_s,
+                            .i32_trunc_sat_f64_u,
+                            .i64_trunc_sat_f32_s,
+                            .i64_trunc_sat_f32_u,
+                            .i64_trunc_sat_f64_s,
+                            .i64_trunc_sat_f64_u,
+                            => {
+                                if (height < 1) return false;
+                            },
+                            else => return false,
+                        }
+                    },
+                    .@"unreachable", .br, .br_table, .@"return", .return_call_nav, .return_call_indirect => return false,
+                    else => {
+                        const pops = singlePushInstPops(sub, mir_extra) orelse return false;
+                        if (height < pops) return false;
+                        height = height - pops + 1;
+                    },
+                }
+            }
+            return height == expected_results;
+        }
+
+        const TryGuardInfo = struct {
+            err_local: u32,
+            handler_start: usize,
+            handler_end: usize,
+            handler_non_dbg_len: usize,
+            handler_writes_err: bool,
+        };
+
+        fn matchMirTryGuard(
+            insts: []const Inst,
+            guard_start: usize,
+            guard_end: usize,
+            br_to_self_count: []const u32,
+        ) ?TryGuardInfo {
+            if (insts[guard_start].tag != .block or insts[guard_start].data.block_type != .empty) return null;
+            if (br_to_self_count[guard_start] != 1) return null;
+            const body = insts[guard_start + 1 .. guard_end];
+
+            // Skip leading `.dbg_line` to find `local.get $err; i32.eqz; br_if 0`.
+            var p: usize = 0;
+            while (p < body.len and body[p].tag == .dbg_line) : (p += 1) {}
+            if (p >= body.len or body[p].tag != .local_get) return null;
+            const err_local = body[p].data.local;
+            p += 1;
+            while (p < body.len and body[p].tag == .dbg_line) : (p += 1) {}
+            if (p >= body.len or body[p].tag != .i32_eqz) return null;
+            p += 1;
+            while (p < body.len and body[p].tag == .dbg_line) : (p += 1) {}
+            if (p >= body.len or body[p].tag != .br_if or body[p].data.label != 0) return null;
+            p += 1;
+
+            const handler_start = guard_start + 1 + p;
+            const handler = insts[handler_start..guard_end];
+            const last_rel = prevNonDbgIndex(handler, handler.len) orelse return null;
+            switch (handler[last_rel].tag) {
+                .br, .@"return", .@"unreachable", .return_call_nav, .return_call_indirect => {},
+                else => return null,
+            }
+            if (handler[last_rel].tag == .br and handler[last_rel].data.label == 0) return null;
+
+            var non_dbg_len: usize = 0;
+            var writes_err = false;
+            for (handler) |h_inst| {
+                if (h_inst.tag == .dbg_line) continue;
+                non_dbg_len += 1;
+                switch (h_inst.tag) {
+                    .block, .loop, .end, .br_if, .br_table => return null,
+                    .br => if (h_inst.data.label == 0) return null,
+                    .local_set, .local_tee => if (h_inst.data.local == err_local) {
+                        writes_err = true;
+                    },
+                    else => {},
+                }
+            }
+            if (non_dbg_len == 0 or non_dbg_len > 16) return null;
+
+            return .{
+                .err_local = err_local,
+                .handler_start = handler_start,
+                .handler_end = guard_end,
+                .handler_non_dbg_len = non_dbg_len,
+                .handler_writes_err = writes_err,
+            };
+        }
+
+        fn findConstErrAssignBefore(body: []const Inst, exit_idx: usize, err_local: u32) ?i32 {
+            var scanned: usize = 0;
+            var idx = exit_idx;
+            while (idx > 0 and scanned < 8) {
+                idx -= 1;
+                const inst = body[idx];
+                if (inst.tag == .dbg_line) continue;
+                scanned += 1;
+                switch (inst.tag) {
+                    .local_set, .local_tee => {
+                        if (inst.data.local == err_local) {
+                            const prev = prevNonDbgIndex(body, idx) orelse return null;
+                            if (body[prev].tag == .i32_const) {
+                                return body[prev].data.imm32;
+                            }
+                            return null;
+                        }
+                    },
+                    .local_get => {
+                        if (inst.data.local == err_local) return null;
+                    },
+                    .block,
+                    .loop,
+                    .end,
+                    .br,
+                    .br_if,
+                    .br_table,
+                    .@"return",
+                    .@"unreachable",
+                    .return_call_nav,
+                    .return_call_indirect,
+                    .call_nav,
+                    .call_indirect,
+                    .call_intrinsic,
+                    .call_tag_index,
+                    => return null,
+                    else => {},
+                }
+            }
+            return null;
+        }
+
+        fn appendClonedMirHandler(
+            gpa: Allocator,
+            dst: *std.ArrayList(Inst),
+            handler: []const Inst,
+            err_local: u32,
+            const_val: i32,
+            substitute_err: bool,
+            depth_shift: u32,
+        ) Allocator.Error!void {
+            for (handler) |h_inst| {
+                var copy = h_inst;
+                if (substitute_err and copy.tag == .local_get and copy.data.local == err_local) {
+                    copy = .{ .tag = .i32_const, .data = .{ .imm32 = const_val } };
+                } else if (copy.tag == .br) {
+                    // `handler` is flat (no nested blocks/loops) and `label >= 1` targets outside the guard block.
+                    copy.data.label += depth_shift;
+                }
+                try dst.append(gpa, copy);
+            }
+        }
+
+        /// Thread chained inline `try` guard blocks directly into preceding void-block
+        /// (`i32.const C; local.set $err; br $blk`) or value-block (`block (.i32) { ... i32.const C; br $blk }; local.set $err`)
+        /// error exits so nested inline `try` helpers collapse without intermediate error locals.
+        fn threadTryGuardBlocks(
+            gpa: Allocator,
+            insts: []const Inst,
+            out: *std.ArrayList(Inst),
+            mir_extra: []const u32,
+        ) Allocator.Error!bool {
+            const max_thread_block_len: usize = 2048;
+
+            const matching_ends = try gpa.alloc(u32, insts.len);
+            defer gpa.free(matching_ends);
+            @memset(matching_ends, std.math.maxInt(u32));
+
+            const br_to_self_count = try gpa.alloc(u32, insts.len);
+            defer gpa.free(br_to_self_count);
+            @memset(br_to_self_count, 0);
+
+            {
+                var stack: std.ArrayList(u32) = .empty;
+                defer stack.deinit(gpa);
+                for (insts, 0..) |inst, idx| {
+                    switch (inst.tag) {
+                        .block, .loop => try stack.append(gpa, @intCast(idx)),
+                        .end => if (stack.pop()) |start_idx| {
+                            matching_ends[start_idx] = @intCast(idx);
+                        },
+                        .br, .br_if => {
+                            const d = inst.data.label;
+                            if (d < stack.items.len) {
+                                br_to_self_count[stack.items[stack.items.len - 1 - d]] +|= 1;
+                            }
+                        },
+                        .br_table => {
+                            const payload = inst.data.payload;
+                            const table_len = mir_extra[payload];
+                            const targets = mir_extra[payload + 1 ..][0..table_len];
+                            for (targets) |d| {
+                                if (d < stack.items.len) {
+                                    br_to_self_count[stack.items[stack.items.len - 1 - d]] +|= 1;
+                                }
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            }
+
+            out.clearRetainingCapacity();
+            try out.ensureTotalCapacity(gpa, insts.len);
+
+            var out_open_stack: std.ArrayList(usize) = .empty;
+            defer out_open_stack.deinit(gpa);
+
+            var scratch_blk: std.ArrayList(Inst) = .empty;
+            defer scratch_blk.deinit(gpa);
+
+            const ClosedBlock = struct { start: usize, end: usize };
+            const ClosedBlockSet = struct { blk: ClosedBlock, set_pos: usize, local: u32 };
+            var last_closed_block: ?ClosedBlock = null;
+            var last_closed_set: ?ClosedBlockSet = null;
+
+            var changed = false;
+            var i: usize = 0;
+            while (i < insts.len) {
+                const inst = insts[i];
+                if (inst.tag == .block) {
+                    const guard_end = matching_ends[i];
+                    if (guard_end != std.math.maxInt(u32)) {
+                        if (matchMirTryGuard(insts, i, guard_end, br_to_self_count)) |guard| {
+                            const is_value_block = if (last_closed_block != null and
+                                out.items[last_closed_block.?.start].tag == .block and
+                                out.items[last_closed_block.?.start].data.block_type == .empty)
+                                false
+                            else if (last_closed_set != null and
+                                last_closed_set.?.local == guard.err_local and
+                                out.items[last_closed_set.?.blk.start].tag == .block and
+                                out.items[last_closed_set.?.blk.start].data.block_type == .i32)
+                                true
+                            else
+                                null;
+
+                            if (is_value_block) |val_blk| blk_try: {
+                                const cb = if (val_blk) last_closed_set.?.blk else last_closed_block.?;
+                                const body = out.items[cb.start + 1 .. cb.end];
+                                if (body.len == 0 or body.len > max_thread_block_len) break :blk_try;
+
+                                // Validate all exits of `cb` assign/push a known constant `i32`.
+                                var non_zero_exits: usize = 0;
+                                var depth: u32 = 0;
+                                for (body, 0..) |b_inst, bi| {
+                                    switch (b_inst.tag) {
+                                        .block, .loop => depth += 1,
+                                        .end => {
+                                            if (depth == 0) break :blk_try;
+                                            depth -= 1;
+                                        },
+                                        .br_if => {
+                                            if (b_inst.data.label == depth) break :blk_try;
+                                        },
+                                        .br_table => {
+                                            const payload = b_inst.data.payload;
+                                            const table_len = mir_extra[payload];
+                                            for (mir_extra[payload + 1 ..][0..table_len]) |t| {
+                                                if (t == depth) break :blk_try;
+                                            }
+                                        },
+                                        .br => {
+                                            if (b_inst.data.label == depth) {
+                                                const c = if (val_blk) blk_c: {
+                                                    const prev = prevNonDbgIndex(body, bi) orelse break :blk_try;
+                                                    if (body[prev].tag != .i32_const) break :blk_try;
+                                                    break :blk_c body[prev].data.imm32;
+                                                } else (findConstErrAssignBefore(body, bi, guard.err_local) orelse break :blk_try);
+                                                if (c != 0) non_zero_exits += 1;
+                                            }
+                                        },
+                                        else => {},
+                                    }
+                                }
+                                if (depth != 0) break :blk_try;
+
+                                // Check reachable fallthrough exit at the end of `body`.
+                                var fallthrough_const: ?i32 = null;
+                                var fallthrough_const_idx: usize = 0;
+                                if (prevNonDbgIndex(body, body.len)) |last_rel| {
+                                    const is_uncond = switch (body[last_rel].tag) {
+                                        .br, .br_table, .@"return", .@"unreachable", .return_call_nav, .return_call_indirect => true,
+                                        else => false,
+                                    };
+                                    if (!is_uncond) {
+                                        const fc = if (val_blk) blk_fc: {
+                                            if (body[last_rel].tag != .i32_const) break :blk_try;
+                                            fallthrough_const_idx = last_rel;
+                                            break :blk_fc body[last_rel].data.imm32;
+                                        } else (findConstErrAssignBefore(body, body.len, guard.err_local) orelse break :blk_try);
+                                        fallthrough_const = fc;
+                                        if (fc != 0) non_zero_exits += 1;
+                                    }
+                                } else {
+                                    break :blk_try;
+                                }
+
+                                // Bloat guard: tiny handlers (<= 4 instrs, e.g. `local.get $err; br 1`) shrink
+                                // code even across many error exits; medium handlers stay tightly capped.
+                                const max_exits: usize = if (guard.handler_non_dbg_len <= 4)
+                                    12
+                                else if (guard.handler_non_dbg_len <= 12)
+                                    4
+                                else
+                                    1;
+                                if (non_zero_exits > max_exits) {
+                                    break :blk_try;
+                                }
+
+                                // Rewrite `cb` into `scratch_blk`.
+                                const handler = insts[guard.handler_start..guard.handler_end];
+                                scratch_blk.clearRetainingCapacity();
+                                try scratch_blk.ensureTotalCapacity(gpa, body.len + 2 + non_zero_exits * (handler.len + 2));
+                                try scratch_blk.append(gpa, .{ .tag = .block, .data = .{ .block_type = .empty } });
+
+                                depth = 0;
+                                var bi: usize = 0;
+                                while (bi < body.len) : (bi += 1) {
+                                    const b_inst = body[bi];
+                                    if (val_blk and fallthrough_const != null and bi == fallthrough_const_idx) {
+                                        const fc = fallthrough_const.?;
+                                        try scratch_blk.append(gpa, b_inst); // i32_const fc
+                                        try scratch_blk.append(gpa, .{ .tag = .local_set, .data = .{ .local = guard.err_local } });
+                                        if (fc != 0) {
+                                            try appendClonedMirHandler(gpa, &scratch_blk, handler, guard.err_local, fc, !guard.handler_writes_err, 0);
+                                        }
+                                        continue;
+                                    }
+                                    switch (b_inst.tag) {
+                                        .block, .loop => {
+                                            depth += 1;
+                                            try scratch_blk.append(gpa, b_inst);
+                                        },
+                                        .end => {
+                                            depth -= 1;
+                                            try scratch_blk.append(gpa, b_inst);
+                                        },
+                                        .br => {
+                                            if (b_inst.data.label == depth) {
+                                                if (val_blk) {
+                                                    const prev = prevNonDbgIndex(body, bi).?;
+                                                    const c = body[prev].data.imm32;
+                                                    // `body[prev]` (`i32_const c`) was already emitted into `scratch_blk`.
+                                                    // Insert `local_set $err` right after it (before any dbg_lines that followed).
+                                                    try scratch_blk.append(gpa, .{ .tag = .local_set, .data = .{ .local = guard.err_local } });
+                                                    if (c != 0) {
+                                                        try appendClonedMirHandler(gpa, &scratch_blk, handler, guard.err_local, c, !guard.handler_writes_err, depth);
+                                                    } else {
+                                                        try scratch_blk.append(gpa, b_inst);
+                                                    }
+                                                } else {
+                                                    const c = findConstErrAssignBefore(body, bi, guard.err_local).?;
+                                                    if (c != 0) {
+                                                        try appendClonedMirHandler(gpa, &scratch_blk, handler, guard.err_local, c, !guard.handler_writes_err, depth);
+                                                    } else {
+                                                        try scratch_blk.append(gpa, b_inst);
+                                                    }
+                                                }
+                                            } else {
+                                                try scratch_blk.append(gpa, b_inst);
+                                            }
+                                        },
+                                        else => try scratch_blk.append(gpa, b_inst),
+                                    }
+                                }
+                                if (!val_blk) {
+                                    if (fallthrough_const) |fc| {
+                                        if (fc != 0) {
+                                            try appendClonedMirHandler(gpa, &scratch_blk, handler, guard.err_local, fc, !guard.handler_writes_err, 0);
+                                        }
+                                    }
+                                }
+                                try scratch_blk.append(gpa, .{ .tag = .end, .data = .{ .tag = {} } });
+
+                                // Replace `out[cb.start..]` (including trailing `local_set $err` and dbg_lines) with `scratch_blk`.
+                                out.items.len = cb.start;
+                                try out.appendSlice(gpa, scratch_blk.items);
+                                last_closed_block = .{ .start = cb.start, .end = out.items.len - 1 };
+                                last_closed_set = null;
+                                i = guard_end + 1;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+                }
+
+                // Normal emission while maintaining `out_open_stack` / `last_closed_block` / `last_closed_set`.
+                switch (inst.tag) {
+                    .block, .loop => {
+                        try out_open_stack.append(gpa, out.items.len);
+                        try out.append(gpa, inst);
+                        last_closed_block = null;
+                        last_closed_set = null;
+                    },
+                    .end => {
+                        const end_pos = out.items.len;
+                        try out.append(gpa, inst);
+                        if (out_open_stack.pop()) |open_pos| {
+                            last_closed_block = .{ .start = open_pos, .end = end_pos };
+                        } else {
+                            last_closed_block = null;
+                        }
+                        last_closed_set = null;
+                    },
+                    .dbg_line => {
+                        try out.append(gpa, inst);
+                    },
+                    .local_set => {
+                        const set_pos = out.items.len;
+                        try out.append(gpa, inst);
+                        if (last_closed_block) |cb| {
+                            last_closed_set = .{ .blk = cb, .set_pos = set_pos, .local = inst.data.local };
+                        } else {
+                            last_closed_set = null;
+                        }
+                        last_closed_block = null;
+                    },
+                    else => {
+                        try out.append(gpa, inst);
+                        last_closed_block = null;
+                        last_closed_set = null;
+                    },
+                }
                 i += 1;
             }
 
@@ -4473,10 +5024,17 @@ fn Pass(comptime Inst: type) type {
             return br_idx;
         }
 
-        fn hasUnconditionalControlTransfer(body: []const Inst) bool {
+        fn hasDepth0UnconditionalControlTransfer(body: []const Inst) bool {
+            var depth: u32 = 0;
             for (body) |inst| {
                 switch (inst.tag) {
-                    .@"unreachable", .br, .br_table, .@"return", .return_call_nav, .return_call_indirect => return true,
+                    .block, .loop => depth += 1,
+                    .end => if (depth > 0) {
+                        depth -= 1;
+                    },
+                    .@"unreachable", .br, .br_table, .@"return", .return_call_nav, .return_call_indirect => {
+                        if (depth == 0) return true;
+                    },
                     else => {},
                 }
             }
@@ -7613,9 +8171,9 @@ test "optimizeMemoryAccesses: store-to-load forwarding, narrow bit-slice extract
         try testing.expectEqualSlices(
             Mir.Inst.Tag,
             &.{
-                .local_get, .i32_const, .i32_store,
-                .local_get, .i32_const, .i32_store,
-                .i32_const, .@"return", .end,
+                .local_get,          .i32_const, .i32_store,
+                .local_get,          .i32_const, .i32_store,
+                .i32_const,          .@"return", .end,
                 .dbg_epilogue_begin,
             },
             tags,
@@ -7939,9 +8497,9 @@ test "peepholes: v128.andnot, shift/rotate bitmask elision, and rotate synthesis
         for (m.instructions.items(.tag), m.instructions.items(.data)) |t, d| {
             if (t == .simd_prefix) {
                 const op = m.extra.items[d.payload];
-                if (op == @intFromEnum(std.wasm.SimdOpcode.v128_andnot)) andnot_count += 1;
-                if (op == @intFromEnum(std.wasm.SimdOpcode.v128_not)) not_count += 1;
-                if (op == @intFromEnum(std.wasm.SimdOpcode.v128_and)) and_count += 1;
+                if (op == @backingInt(std.wasm.SimdOpcode.v128_andnot)) andnot_count += 1;
+                if (op == @backingInt(std.wasm.SimdOpcode.v128_not)) not_count += 1;
+                if (op == @backingInt(std.wasm.SimdOpcode.v128_and)) and_count += 1;
             }
         }
         try testing.expectEqual(@as(usize, 3), andnot_count);
@@ -8280,6 +8838,174 @@ test "cond_br wrapper block folding and frequency-sorted compactLocals (#245)" {
     }
 }
 
+test "trailing br 0 stripping and chained inline try jump-threading (#248)" {
+    // 1. Two-level chained void-block `try` (`pop` inside `popI32`) threads error code 160
+    // directly to the outer handler and removes both guard blocks.
+    {
+        var m: TestMir = .{};
+        defer m.deinit();
 
+        // Outer block @1 (epilogue)
+        try m.addBlock(.block, .empty);
+        // Outer inline helper block (popI32): sets val=local 3, err=local 4
+        try m.addBlock(.block, .empty);
+        // Inner inline helper block (pop): sets ptr=local 1, err=local 2
+        try m.addBlock(.block, .empty);
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 0);
+        try m.addLabel(.br_if, 0);
+        try m.addI32(0);
+        try m.addLocal(.local_set, 1);
+        try m.addI32(160);
+        try m.addLocal(.local_set, 2);
+        try m.addLabel(.br, 1);
+        try m.addTag(.end);
+        try m.addLocal(.local_get, 0);
+        try m.addLocal(.local_set, 1);
+        try m.addI32(0);
+        try m.addLocal(.local_set, 2);
+        try m.addLabel(.br, 0);
+        try m.addTag(.end);
+        // Inner try guard
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 2);
+        try m.addTag(.i32_eqz);
+        try m.addLabel(.br_if, 0);
+        try m.addI32(0);
+        try m.addLocal(.local_set, 3);
+        try m.addLocal(.local_get, 2);
+        try m.addLocal(.local_set, 4);
+        try m.addLabel(.br, 1);
+        try m.addTag(.end);
+        // Fast path of popI32
+        try m.addLocal(.local_get, 1);
+        try m.addLocal(.local_set, 3);
+        try m.addI32(0);
+        try m.addLocal(.local_set, 4);
+        try m.addLabel(.br, 0);
+        try m.addTag(.end);
+        // Outer try guard -> return err
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 4);
+        try m.addTag(.i32_eqz);
+        try m.addLabel(.br_if, 0);
+        try m.addLocal(.local_get, 4);
+        try m.addTag(.@"return");
+        try m.addTag(.end);
+        try m.addLocal(.local_get, 3);
+        try m.addTag(.@"return");
+        try m.addTag(.end);
+        try m.finishFunc();
+        try m.run();
 
+        var has_160 = false;
+        var block_count: usize = 0;
+        for (m.instructions.items(.tag), m.instructions.items(.data)) |t, d| {
+            if (t == .i32_const and d.imm32 == 160) has_160 = true;
+            if (t == .block) block_count += 1;
+            // Neither guard `br_if` on local 2 / local 4 should remain.
+            if (t == .local_get) {
+                try testing.expect(d.local != 2);
+                try testing.expect(d.local != 4);
+            }
+        }
+        try testing.expect(has_160);
+        try testing.expect(block_count <= 2);
+    }
 
+    // 2. Value-block `block (.i32)` wrapped in redundant `block (.i32) { ...; br 0 }` + `local.set` + guard (`pushI32`).
+    {
+        var m: TestMir = .{};
+        defer m.deinit();
+
+        try m.addBlock(.block, .i32); // redundant outer wrapper
+        try m.addBlock(.block, .i32); // inner push()
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 0);
+        try m.addLocal(.local_get, 1);
+        try m.addTag(.i32_lt_u);
+        try m.addLabel(.br_if, 0);
+        try m.addI32(159);
+        try m.addLabel(.br, 1);
+        try m.addTag(.end);
+        try m.addI32(0);
+        try m.addLabel(.br, 0);
+        try m.addTag(.end);
+        try m.addLabel(.br, 0);
+        try m.addTag(.end);
+        try m.addLocal(.local_set, 2);
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 2);
+        try m.addTag(.i32_eqz);
+        try m.addLabel(.br_if, 0);
+        try m.addLocal(.local_get, 2);
+        try m.addTag(.@"return");
+        try m.addTag(.end);
+        try m.addI32(0);
+        try m.addTag(.@"return");
+        try m.finishFunc();
+        try m.run();
+
+        var has_159 = false;
+        var has_val_block = false;
+        for (m.instructions.items(.tag), m.instructions.items(.data)) |t, d| {
+            if (t == .i32_const and d.imm32 == 159) has_159 = true;
+            if (t == .block and d.block_type == .i32) has_val_block = true;
+            if (t == .local_get) try testing.expect(d.local != 2);
+        }
+        try testing.expect(has_159);
+        try testing.expect(!has_val_block);
+    }
+
+    // 3. Negative guard: trailing `br 0` with extra value on stack (non-exact stack height) must NOT be stripped.
+    {
+        var m: TestMir = .{};
+        defer m.deinit();
+
+        try m.addBlock(.block, .empty);
+        try m.addI32(42); // extra unconsumed stack value discarded by `br 0`
+        try m.addLabel(.br, 0);
+        try m.addTag(.end);
+        try m.addI32(0);
+        try m.addTag(.@"return");
+        try m.finishFunc();
+        try m.run();
+
+        var has_block = false;
+        var has_br0 = false;
+        for (m.instructions.items(.tag), m.instructions.items(.data)) |t, d| {
+            if (t == .block) has_block = true;
+            if (t == .br and d.label == 0) has_br0 = true;
+        }
+        try testing.expect(has_block);
+        try testing.expect(has_br0);
+    }
+
+    // 4. Negative guard: dynamic error assignment must NOT be jump-threaded.
+    {
+        var m: TestMir = .{};
+        defer m.deinit();
+
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 0); // dynamic error code, not a constant
+        try m.addLocal(.local_set, 1);
+        try m.addTag(.end);
+        try m.addBlock(.block, .empty);
+        try m.addLocal(.local_get, 1);
+        try m.addTag(.i32_eqz);
+        try m.addLabel(.br_if, 0);
+        try m.addLocal(.local_get, 1);
+        try m.addTag(.@"return");
+        try m.addTag(.end);
+        try m.addI32(0);
+        try m.addTag(.@"return");
+        try m.finishFunc();
+        try m.run();
+
+        var has_eqz = false;
+        for (m.instructions.items(.tag)) |t| {
+            if (t == .i32_eqz) has_eqz = true;
+        }
+        try testing.expect(has_eqz);
+    }
+}
