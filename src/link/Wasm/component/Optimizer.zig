@@ -127,9 +127,9 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
         const modified_funcs = allocator.alloc(bool, module.funcs.items.len) catch return error.OutOfMemory;
         defer allocator.free(modified_funcs);
 
-        for (0..max_inline_rounds) |_| {
+        for (0..max_inline_rounds) |round| {
             @memset(modified_funcs, false);
-            const any_inlined = try inlineTrivialFunctions(allocator, module, options.optimize_mode, modified_funcs);
+            const any_inlined = try inlineTrivialFunctions(allocator, module, options.optimize_mode, round > 0, modified_funcs);
             if (!any_inlined) break;
             for (module.num_func_imports..module.funcs.items.len) |i| {
                 if (modified_funcs[i]) {
@@ -859,7 +859,7 @@ fn optimizeFuncBody(
 
     _ = try outlineSharedShadowStackEpilogue(arena, module, func, &root_list, is_64);
 
-    const compacted = compactLocals(arena, module, func, &root_list) catch return error.OutOfMemory;
+    const compacted = compactLocals(arena, module, func, &root_list, is_64) catch return error.OutOfMemory;
 
     var out_buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out_buf.deinit(allocator);
@@ -1626,9 +1626,27 @@ const ShadowStackFrame = struct {
     frame_size: u64,
     body_start: usize,
     body_end: usize,
+    epilogue_end: usize,
     has_epilogue: bool,
     has_trailing_return: bool,
 };
+
+fn isPureReturnValuePush(inst: Instr, fp: u32, sp_save: ?u32) bool {
+    return switch (inst) {
+        .local_get => |lidx| lidx != fp and (sp_save == null or lidx != sp_save.?),
+        .i32_const, .i64_const, .ref_func => true,
+        .raw => |r| r.len > 0 and switch (r[0]) {
+            0x43, 0x44, 0xd0 => true,
+            0xfd => blk: {
+                var p: usize = 1;
+                const sub = readU32(r, &p) catch break :blk false;
+                break :blk sub == 0x0c;
+            },
+            else => false,
+        },
+        else => false,
+    };
+}
 
 fn detectShadowStackFrame(items: []const Instr, is_64: bool) ?ShadowStackFrame {
     if (items.len < 6) return null;
@@ -1645,6 +1663,7 @@ fn detectShadowStackFrame(items: []const Instr, is_64: bool) ?ShadowStackFrame {
     var frame_size: u64 = 0;
     var body_start: usize = 0;
     var body_end: usize = 0;
+    var epilogue_end: usize = pre_ret_end;
     var has_epilogue = false;
 
     if (pre_ret_end >= 9 and
@@ -1655,15 +1674,21 @@ fn detectShadowStackFrame(items: []const Instr, is_64: bool) ?ShadowStackFrame {
         if (matchPtrConst(items[1], is_64)) |cand_sz| {
             if (cand_sz > 0) {
                 const cand_fp = if (items[3] == .local_tee) items[3].local_tee else items[3].local_set;
-                if (items[pre_ret_end - 4] == .local_get and items[pre_ret_end - 4].local_get == cand_fp and
-                    (matchPtrConst(items[pre_ret_end - 3], is_64) orelse -1) == cand_sz and
-                    items[pre_ret_end - 2] == .numeric_op and items[pre_ret_end - 2].numeric_op == add_op and
-                    items[pre_ret_end - 1] == .raw and std.mem.eql(u8, items[pre_ret_end - 1].raw, &.{ 0x24, 0x00 }))
+                var epi_end = pre_ret_end;
+                while (epi_end > 9 and isPureReturnValuePush(items[epi_end - 1], cand_fp, null)) {
+                    epi_end -= 1;
+                }
+                if (epi_end >= 9 and
+                    items[epi_end - 4] == .local_get and items[epi_end - 4].local_get == cand_fp and
+                    (matchPtrConst(items[epi_end - 3], is_64) orelse -1) == cand_sz and
+                    items[epi_end - 2] == .numeric_op and items[epi_end - 2].numeric_op == add_op and
+                    items[epi_end - 1] == .raw and std.mem.eql(u8, items[epi_end - 1].raw, &.{ 0x24, 0x00 }))
                 {
                     fp = cand_fp;
                     frame_size = @intCast(cand_sz);
                     body_start = 5;
-                    body_end = pre_ret_end - 4;
+                    body_end = epi_end - 4;
+                    epilogue_end = epi_end;
                     has_epilogue = true;
                 }
             }
@@ -1680,16 +1705,23 @@ fn detectShadowStackFrame(items: []const Instr, is_64: bool) ?ShadowStackFrame {
             if (cand_sz > 0) {
                 const cand_sp = items[1].local_tee;
                 const cand_fp = if (items[4] == .local_tee) items[4].local_tee else items[4].local_set;
-                if (cand_sp != cand_fp and
-                    items[pre_ret_end - 2] == .local_get and items[pre_ret_end - 2].local_get == cand_sp and
-                    items[pre_ret_end - 1] == .raw and std.mem.eql(u8, items[pre_ret_end - 1].raw, &.{ 0x24, 0x00 }))
-                {
-                    fp = cand_fp;
-                    sp_save = cand_sp;
-                    frame_size = @intCast(cand_sz);
-                    body_start = 6;
-                    body_end = pre_ret_end - 2;
-                    has_epilogue = true;
+                if (cand_sp != cand_fp) {
+                    var epi_end = pre_ret_end;
+                    while (epi_end > 8 and isPureReturnValuePush(items[epi_end - 1], cand_fp, cand_sp)) {
+                        epi_end -= 1;
+                    }
+                    if (epi_end >= 8 and
+                        items[epi_end - 2] == .local_get and items[epi_end - 2].local_get == cand_sp and
+                        items[epi_end - 1] == .raw and std.mem.eql(u8, items[epi_end - 1].raw, &.{ 0x24, 0x00 }))
+                    {
+                        fp = cand_fp;
+                        sp_save = cand_sp;
+                        frame_size = @intCast(cand_sz);
+                        body_start = 6;
+                        body_end = epi_end - 2;
+                        epilogue_end = epi_end;
+                        has_epilogue = true;
+                    }
                 }
             }
         }
@@ -1705,6 +1737,7 @@ fn detectShadowStackFrame(items: []const Instr, is_64: bool) ?ShadowStackFrame {
                 frame_size = @intCast(cand_sz);
                 body_start = 4;
                 body_end = pre_ret_end;
+                epilogue_end = pre_ret_end;
                 has_epilogue = false;
             }
         }
@@ -1717,6 +1750,7 @@ fn detectShadowStackFrame(items: []const Instr, is_64: bool) ?ShadowStackFrame {
         .frame_size = frame_size,
         .body_start = body_start,
         .body_end = body_end,
+        .epilogue_end = epilogue_end,
         .has_epilogue = has_epilogue,
         .has_trailing_return = has_trailing_return,
     };
@@ -1961,7 +1995,6 @@ fn forwardDeadStackCopyLoads(arena: std.mem.Allocator, root_list: *InstrList, is
     const body_start = frame.body_start;
     const body_end = frame.body_end;
     const has_epilogue = frame.has_epilogue;
-    const has_trailing_return = frame.has_trailing_return;
 
     var body_list: InstrList = .empty;
     body_list.appendSlice(arena, items[body_start..body_end]) catch return error.OutOfMemory;
@@ -1972,25 +2005,25 @@ fn forwardDeadStackCopyLoads(arena: std.mem.Allocator, root_list: *InstrList, is
     }
     if (!any_changed) return false;
 
+    // Bonus: if `fp` (and `sp_save`) now has no remaining uses in the body and there are no early returns/traps, strip the prologue and epilogue too.
+    if (!sliceUsesLocalOrEarlyExit(body_list.items, fp, sp_save, has_epilogue) and
+        (!has_epilogue or !hasBranchToDepth(body_list.items, 0)))
+    {
+        const suffix = items[frame.epilogue_end..];
+        var stripped: InstrList = .empty;
+        stripped.ensureTotalCapacity(arena, body_list.items.len + suffix.len) catch return error.OutOfMemory;
+        stripped.appendSliceAssumeCapacity(body_list.items);
+        stripped.appendSliceAssumeCapacity(suffix);
+        root_list.* = stripped;
+        return true;
+    }
+
     var new_list: InstrList = .empty;
     const cap = body_start + body_list.items.len + (items.len - body_end);
     new_list.ensureTotalCapacity(arena, cap) catch return error.OutOfMemory;
     new_list.appendSliceAssumeCapacity(items[0..body_start]);
     new_list.appendSliceAssumeCapacity(body_list.items);
-    const new_body_end = new_list.items.len;
     new_list.appendSliceAssumeCapacity(items[body_end..]);
-
-    // Bonus: if `fp` (and `sp_save`) now has no remaining uses in the body and there are no early returns/traps, strip the prologue and epilogue too.
-    if (!sliceUsesLocalOrEarlyExit(new_list.items[body_start..new_body_end], fp, sp_save, has_epilogue)) {
-        const stripped_body_len = new_body_end - body_start;
-        std.mem.copyForwards(Instr, new_list.items[0..stripped_body_len], new_list.items[body_start..new_body_end]);
-        var final_len = stripped_body_len;
-        if (has_trailing_return) {
-            new_list.items[final_len] = .return_;
-            final_len += 1;
-        }
-        new_list.shrinkRetainingCapacity(final_len);
-    }
 
     root_list.* = new_list;
     return true;
@@ -2718,6 +2751,9 @@ fn foldDerivedPtrOffsets(
     defer gpa.free(init_read_counts);
     @memset(init_read_counts, 0);
     countLocalReadsInSlice(body_slice, init_read_counts);
+    if (frame) |f| {
+        countLocalReadsInSlice(root_list.items[f.epilogue_end..], init_read_counts);
+    }
 
     const bindings = gpa.alloc(?DerivedPtr, total_locals) catch return error.OutOfMemory;
     defer gpa.free(bindings);
@@ -2745,6 +2781,7 @@ fn foldDerivedPtrOffsets(
         @memset(init_read_counts, 0);
         countLocalReadsInSlice(rewritten_body.items, init_read_counts);
         if (frame) |f| {
+            countLocalReadsInSlice(root_list.items[f.epilogue_end..], init_read_counts);
             if (f.fp < init_read_counts.len) init_read_counts[f.fp] += 1;
             if (f.sp_save) |sp| {
                 if (sp < init_read_counts.len) init_read_counts[sp] += 1;
@@ -3049,14 +3086,11 @@ fn scalarizeShadowStackSlots(
     if (!sliceUsesLocalOrEarlyExit(body_slice, frame.fp, frame.sp_save, frame.has_epilogue) and
         (!frame.has_epilogue or !hasBranchToDepth(body_slice, 0)))
     {
+        const suffix = root_list.items[frame.epilogue_end..];
         const stripped_body_len = frame.body_end - frame.body_start;
         std.mem.copyForwards(Instr, root_list.items[0..stripped_body_len], body_slice);
-        var final_len = stripped_body_len;
-        if (frame.has_trailing_return) {
-            root_list.items[final_len] = .return_;
-            final_len += 1;
-        }
-        root_list.shrinkRetainingCapacity(final_len);
+        std.mem.copyForwards(Instr, root_list.items[stripped_body_len .. stripped_body_len + suffix.len], suffix);
+        root_list.shrinkRetainingCapacity(stripped_body_len + suffix.len);
         return true;
     }
 
@@ -3115,9 +3149,7 @@ fn scalarizeShadowStackSlots(
     if (!sliceUsesLocalOrEarlyExit(rewritten_body.items, frame.fp, frame.sp_save, frame.has_epilogue) and
         (!frame.has_epilogue or !hasBranchToDepth(rewritten_body.items, 0)))
     {
-        if (frame.has_trailing_return) {
-            rewritten_body.append(arena, .return_) catch return error.OutOfMemory;
-        }
+        rewritten_body.appendSlice(arena, root_list.items[frame.epilogue_end..]) catch return error.OutOfMemory;
         root_list.* = rewritten_body;
     } else {
         var new_root: InstrList = .empty;
@@ -4072,9 +4104,7 @@ fn forwardAndEliminateMemoryOps(gpa: std.mem.Allocator, arena: std.mem.Allocator
         if (!sliceUsesLocalOrEarlyExit(body_list.items, frame.fp, frame.sp_save, frame.has_epilogue) and
             (!frame.has_epilogue or !hasBranchToDepth(body_list.items, 0)))
         {
-            if (frame.has_trailing_return) {
-                body_list.append(arena, .return_) catch return error.OutOfMemory;
-            }
+            body_list.appendSlice(arena, root_list.items[frame.epilogue_end..]) catch return error.OutOfMemory;
             root_list.* = body_list;
         } else {
             var new_root: InstrList = .empty;
@@ -6349,6 +6379,7 @@ fn compactLocals(
     module: *const Mod.Module,
     func: *Mod.Func,
     root_list: *InstrList,
+    is_64: bool,
 ) std.mem.Allocator.Error!bool {
     const num_locals = func.local_types.items.len;
     if (num_locals == 0) return false;
@@ -6356,6 +6387,13 @@ fn compactLocals(
     const sig = getFuncSignature(module, func) orelse return false;
     const param_count: u32 = @intCast(sig.params.len);
     const has_type_idxs = func.local_type_idxs.items.len == num_locals;
+
+    // Preserve shadow-stack `fp` and `sp_save` as dedicated colors so live-interval
+    // reuse in Round 0 cannot emit `local.set fp`, which would otherwise disable
+    // post-inline SROA, derived-pointer folding, and memory forwarding.
+    const frame_opt = detectShadowStackFrame(root_list.items, is_64);
+    const reserved_fp: ?u32 = if (frame_opt) |f| f.fp else null;
+    const reserved_sp: ?u32 = if (frame_opt) |f| f.sp_save else null;
 
     const info = try arena.alloc(LocalLiveInfo, num_locals);
     @memset(info, .{});
@@ -6386,9 +6424,12 @@ fn compactLocals(
 
     for (0..num_locals) |i| {
         if (info[i].uses == 0) continue;
+        const local_idx = param_count + @as(u32, @intCast(i));
+        const is_reserved_frame_local = (reserved_fp != null and local_idx == reserved_fp.?) or
+            (reserved_sp != null and local_idx == reserved_sp.?);
         const vt = func.local_types.items[i];
         const tidx = if (has_type_idxs) func.local_type_idxs.items[i] else types.invalid_index;
-        if (info[i].all_reads_dominated and tidx == types.invalid_index) {
+        if (!is_reserved_frame_local and info[i].all_reads_dominated and tidx == types.invalid_index) {
             if (colorableValTypeBucket(vt)) |bucket| {
                 const iv_start = info[i].min_pos;
                 var iv_end = info[i].max_pos;
@@ -8341,6 +8382,20 @@ fn eliminateDeadCode(list: *InstrList) bool {
         switch (inst.*) {
             .block => |*b| {
                 if (eliminateDeadCode(&b.body)) changed = true;
+                // In a void block (`0x40`), an `unreachable` immediately after a loop
+                // whose body ends with an unconditional transfer (e.g. `br 0`) can never
+                // execute because branching to a loop label jumps to its start, not its end.
+                if (b.block_type.len == 1 and b.block_type.bytes[0] == 0x40 and
+                    b.body.items.len >= 2 and
+                    b.body.items[b.body.items.len - 1] == .unreachable_ and
+                    b.body.items[b.body.items.len - 2] == .loop)
+                {
+                    const lp_items = b.body.items[b.body.items.len - 2].loop.body.items;
+                    if (lp_items.len > 0 and lp_items[lp_items.len - 1].isUnconditionalTransfer()) {
+                        b.body.shrinkRetainingCapacity(b.body.items.len - 1);
+                        changed = true;
+                    }
+                }
             },
             .loop => |*l| {
                 if (eliminateDeadCode(&l.body)) changed = true;
@@ -8454,6 +8509,8 @@ const TrivialLeaf = struct {
     needs_result_block: bool = false,
     has_early_return: bool = false,
     uses_global_op: bool = false,
+    uses_sp_global: bool = false,
+    has_loop: bool = false,
     inner_callees: [4]u32 = @splat(types.invalid_index),
     inner_calls_count: u8 = 0,
 };
@@ -8680,8 +8737,10 @@ fn classifyTrivialFunc(
     var needs_result_block: bool = false;
     var has_early_return: bool = false;
     var has_branch_to_func_block: bool = false;
+    var has_br_table: bool = false;
     var uses_global_op: bool = false;
     var uses_global_set: bool = false;
+    var uses_sp_global: bool = false;
     var has_loop: bool = false;
     var seen_cond_branch: bool = false;
     var inner_callees: [4]u32 = @splat(types.invalid_index);
@@ -8727,11 +8786,19 @@ fn classifyTrivialFunc(
         if (op_count > max_scan_ops) return .none;
 
         if (decoded.prefix == 0) {
-            if (decoded.code == 0x23 or decoded.code == 0x24) {
-                uses_global_op = true;
-                if (decoded.code == 0x24) uses_global_set = true;
-            }
             switch (decoded.code) {
+                0x23, 0x24 => {
+                    leading_still_matching = false;
+                    const gidx = readU32(bytes, &pos) catch return .none;
+                    uses_global_op = true;
+                    if (decoded.code == 0x24) uses_global_set = true;
+                    if (gidx == 0) uses_sp_global = true;
+                    if (depth == 0) {
+                        depth0_stack += if (decoded.code == 0x23) 1 else -1;
+                        if (depth0_stack < 0) depth0_stack_exact = false;
+                    }
+                    continue;
+                },
                 0x11, 0x12, 0x13 => return .none,
                 0x10 => {
                     leading_still_matching = false;
@@ -8834,6 +8901,7 @@ fn classifyTrivialFunc(
                 0x0e => {
                     leading_still_matching = false;
                     seen_cond_branch = true;
+                    has_br_table = true;
                     const count = readU32(bytes, &pos) catch return .none;
                     for (0..@as(usize, count) + 1) |_| {
                         const target = readU32(bytes, &pos) catch return .none;
@@ -8952,13 +9020,24 @@ fn classifyTrivialFunc(
             }
         },
         .fast => {
-            if (uses_global_set and has_early_return) return .none;
+            if (uses_global_set and (has_early_return or has_branch_to_func_block)) return .none;
             const single_internal = call_count == 1 and !is_externally_used;
+            const low_fanout = call_count <= 4 and !is_externally_used;
             if (inner_calls_count == 0) {
                 if (single_internal) {
                     if (op_count > 220 or bytes.len > 600) return .none;
+                } else if (!uses_global_op) {
+                    if (op_count > 135) return .none;
+                } else if (!uses_global_set) {
+                    // Red-zone / read-only global leaf accessors (e.g. MultiArrayList.slice,
+                    // post-inline MultiArrayList.items, InternPool.itemPtr, extraData/extraDataTrail).
+                    // Reject multi-exit / switch-table helpers (e.g. Syscall.finish, popV128) to avoid bloat.
+                    if (has_early_return or has_br_table) return .none;
+                    const max_ops: u32 = if (low_fanout) 200 else 165;
+                    const max_bytes: usize = if (low_fanout) 450 else 350;
+                    if (op_count > max_ops or bytes.len > max_bytes) return .none;
                 } else {
-                    if (uses_global_op or op_count > 135) return .none;
+                    return .none;
                 }
             } else if (inner_calls_count == 1) {
                 if (has_loop) return .none;
@@ -8993,6 +9072,8 @@ fn classifyTrivialFunc(
         .needs_result_block = needs_result_block,
         .has_early_return = has_early_return,
         .uses_global_op = uses_global_op,
+        .uses_sp_global = uses_sp_global,
+        .has_loop = has_loop,
         .inner_callees = inner_callees,
         .inner_calls_count = inner_calls_count,
     };
@@ -9019,14 +9100,135 @@ fn markExprExternalRefs(
     }
 }
 
+fn hasRedZoneStackPrologue(bytes: []const u8, is_64: bool) bool {
+    var pos: usize = 0;
+    if (pos + 2 > bytes.len or bytes[pos] != 0x23) return false;
+    pos += 1;
+    const gidx = readU32(bytes, &pos) catch return false;
+    if (gidx != 0) return false;
+    const const_op: u8 = if (is_64) 0x42 else 0x41;
+    if (pos >= bytes.len or bytes[pos] != const_op) return false;
+    pos += 1;
+    if (is_64) {
+        const val = readS64(bytes, &pos) catch return false;
+        if (val <= 0) return false;
+    } else {
+        const val = readS32(bytes, &pos) catch return false;
+        if (val <= 0) return false;
+    }
+    const sub_op: u8 = if (is_64) 0x7d else 0x6b;
+    if (pos >= bytes.len or bytes[pos] != sub_op) return false;
+    pos += 1;
+    if (pos >= bytes.len or (bytes[pos] != 0x21 and bytes[pos] != 0x22)) return false;
+    pos += 1;
+    _ = readU32(bytes, &pos) catch return false;
+    if (pos < bytes.len and bytes[pos] == 0x24) {
+        var gpos = pos + 1;
+        if (readU32(bytes, &gpos)) |set_gidx| {
+            if (set_gidx == 0) return false;
+        } else |_| {}
+    }
+    return true;
+}
+
+fn computeLiveFunctions(
+    allocator: std.mem.Allocator,
+    module: *const Mod.Module,
+    live: []bool,
+) Error!bool {
+    const num_funcs = module.funcs.items.len;
+    @memset(live, false);
+
+    var worklist: std.ArrayListUnmanaged(u32) = .empty;
+    defer worklist.deinit(allocator);
+
+    for (0..module.num_func_imports) |i| {
+        try markLiveFunc(num_funcs, live, &worklist, allocator, @intCast(i));
+    }
+
+    var uses_table = module.num_table_imports > 0;
+    for (module.exports.items) |exp| {
+        if (exp.kind == .func and exp.var_ == .index) {
+            try markLiveFunc(num_funcs, live, &worklist, allocator, exp.var_.index);
+        } else if (exp.kind == .table) {
+            uses_table = true;
+        }
+    }
+
+    if (module.start_var) |sv| {
+        if (sv == .index) {
+            try markLiveFunc(num_funcs, live, &worklist, allocator, sv.index);
+        }
+    }
+
+    for (module.globals.items) |global| {
+        if (!global.is_import and global.init_expr_bytes.len > 0) {
+            try scanExprFuncRefs(global.init_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
+        }
+    }
+
+    for (module.tables.items) |table| {
+        if (!table.is_import and table.hasInitExpr() and table.init_expr_bytes.len > 0) {
+            try scanExprFuncRefs(table.init_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
+        }
+    }
+
+    for (module.data_segments.items) |seg| {
+        if (seg.kind == .active and seg.offset_expr_bytes.len > 0) {
+            try scanExprFuncRefs(seg.offset_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
+        }
+    }
+
+    var elems_seeded = false;
+    while (true) {
+        if (uses_table and !elems_seeded) {
+            elems_seeded = true;
+            for (module.elem_segments.items) |seg| {
+                for (seg.elem_var_indices.items) |v| {
+                    if (v == .index and v.index != types.invalid_index) {
+                        try markLiveFunc(num_funcs, live, &worklist, allocator, v.index);
+                    }
+                }
+                if (seg.elem_expr_bytes.len > 0) {
+                    try scanExprFuncRefs(seg.elem_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
+                }
+                if (seg.kind == .active and seg.offset_expr_bytes.len > 0) {
+                    try scanExprFuncRefs(seg.offset_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
+                }
+            }
+        }
+        const fidx = worklist.pop() orelse {
+            if (uses_table and !elems_seeded) continue;
+            break;
+        };
+        if (fidx < module.num_func_imports or fidx >= num_funcs) continue;
+        const func = module.funcs.items[fidx];
+        if (func.code_bytes.len > 0) {
+            try scanExprFuncRefs(func.code_bytes, num_funcs, live, &worklist, &uses_table, allocator);
+        }
+    }
+
+    return elems_seeded;
+}
+
 fn inlineTrivialFunctions(
     allocator: std.mem.Allocator,
     module: *Mod.Module,
     optimize_mode: OptimizeMode,
+    prune_unreachable: bool,
     modified_funcs: []bool,
 ) Error!bool {
     const num_funcs = module.funcs.items.len;
     if (num_funcs <= module.num_func_imports) return false;
+    const is_64 = moduleIsMemory64(module);
+
+    const live = allocator.alloc(bool, num_funcs) catch return error.OutOfMemory;
+    defer allocator.free(live);
+    if (prune_unreachable) {
+        _ = try computeLiveFunctions(allocator, module, live);
+    } else {
+        @memset(live, true);
+    }
 
     const call_counts = allocator.alloc(u32, num_funcs) catch return error.OutOfMemory;
     defer allocator.free(call_counts);
@@ -9072,7 +9274,9 @@ fn inlineTrivialFunctions(
             try markExprExternalRefs(t.init_expr_bytes, num_funcs, is_externally_used);
         }
     }
-    for (module.funcs.items[module.num_func_imports..]) |func| {
+    for (module.num_func_imports..num_funcs) |fi| {
+        if (!live[fi]) continue;
+        const func = module.funcs.items[fi];
         if (func.is_import or func.code_bytes.len == 0) continue;
         var pos: usize = 0;
         const bytes = func.code_bytes;
@@ -9100,6 +9304,7 @@ fn inlineTrivialFunctions(
 
     var any_trivial = false;
     for (module.num_func_imports..num_funcs) |i| {
+        if (!live[i]) continue;
         const kind = classifyTrivialFunc(
             module,
             @intCast(i),
@@ -9177,6 +9382,7 @@ fn inlineTrivialFunctions(
     var any_inlined = false;
 
     for (module.num_func_imports..num_funcs) |i| {
+        if (!live[i]) continue;
         const func = &module.funcs.items[i];
         if (func.is_import or func.code_bytes.len == 0) continue;
 
@@ -9220,8 +9426,10 @@ fn inlineTrivialFunctions(
 
         const caller_sig = getFuncSignature(module, func) orelse continue;
         const caller_param_count: u32 = @intCast(caller_sig.params.len);
+        const caller_has_redzone = hasRedZoneStackPrologue(func.code_bytes, is_64);
+        const fast_caller_max_bytes: usize = 28672;
         const can_inline_full_leaves = (optimize_mode == .small) or
-            (func.code_bytes.len <= 16384 and func.local_types.items.len <= 512);
+            (func.code_bytes.len <= fast_caller_max_bytes and func.local_types.items.len <= 512);
         const can_inline_tiny_leaves = func.local_types.items.len <= 4096;
 
         // Check whether this non-trivial function calls any trivial function.
@@ -9236,8 +9444,10 @@ fn inlineTrivialFunctions(
                     if (callee != i and callee >= module.num_func_imports and callee < num_funcs) {
                         switch (trivials[callee]) {
                             .leaf => |leaf| {
-                                const is_tiny = leaf.inner_calls_count == 0 and !leaf.uses_global_op and
-                                    leaf.op_count <= 25 and leaf.body_bytes.len <= 80;
+                                if (caller_has_redzone and leaf.uses_sp_global) continue;
+                                const is_tiny = leaf.inner_calls_count == 0 and !leaf.uses_global_op and !leaf.has_loop and
+                                    ((leaf.op_count <= 25 and leaf.body_bytes.len <= 80) or
+                                        (!leaf.needs_result_block and leaf.op_count <= 30 and leaf.body_bytes.len <= 70));
                                 if (can_inline_full_leaves or (can_inline_tiny_leaves and is_tiny)) {
                                     has_trivial_call = true;
                                     break;
@@ -9274,11 +9484,13 @@ fn inlineTrivialFunctions(
                         .leaf => |*leaf| {
                             const extra_result_locals: usize = if (leaf.needs_result_block and leaf.result_count > 1) leaf.result_count else 0;
                             const needed_locals: usize = (leaf.param_count - leaf.prefix_params) + leaf.local_count + extra_result_locals;
-                            const is_tiny = leaf.inner_calls_count == 0 and !leaf.uses_global_op and
-                                leaf.op_count <= 25 and leaf.body_bytes.len <= 80;
-                            const can_inline_site = switch (optimize_mode) {
+                            const is_tiny = leaf.inner_calls_count == 0 and !leaf.uses_global_op and !leaf.has_loop and
+                                ((leaf.op_count <= 25 and leaf.body_bytes.len <= 80) or
+                                    (!leaf.needs_result_block and leaf.op_count <= 30 and leaf.body_bytes.len <= 70));
+                            const sp_safe = !(caller_has_redzone and leaf.uses_sp_global);
+                            const can_inline_site = sp_safe and switch (optimize_mode) {
                                 .small => func.local_types.items.len + needed_locals <= 4096,
-                                .fast => (out.items.len + (bytes.len - pos) <= 16384 and func.local_types.items.len + needed_locals <= 512) or
+                                .fast => (out.items.len + (bytes.len - pos) <= fast_caller_max_bytes and func.local_types.items.len + needed_locals <= 512) or
                                     (is_tiny and func.local_types.items.len + needed_locals <= 4096),
                             };
                             if (can_inline_site) {
@@ -9471,76 +9683,7 @@ fn removeDeadFunctions(
 
     const live = allocator.alloc(bool, num_funcs) catch return error.OutOfMemory;
     defer allocator.free(live);
-    @memset(live, false);
-
-    var worklist: std.ArrayListUnmanaged(u32) = .empty;
-    defer worklist.deinit(allocator);
-
-    for (0..module.num_func_imports) |i| {
-        try markLiveFunc(num_funcs, live, &worklist, allocator, @intCast(i));
-    }
-
-    var uses_table = module.num_table_imports > 0;
-    for (module.exports.items) |exp| {
-        if (exp.kind == .func and exp.var_ == .index) {
-            try markLiveFunc(num_funcs, live, &worklist, allocator, exp.var_.index);
-        } else if (exp.kind == .table) {
-            uses_table = true;
-        }
-    }
-
-    if (module.start_var) |sv| {
-        if (sv == .index) {
-            try markLiveFunc(num_funcs, live, &worklist, allocator, sv.index);
-        }
-    }
-
-    for (module.globals.items) |global| {
-        if (!global.is_import and global.init_expr_bytes.len > 0) {
-            try scanExprFuncRefs(global.init_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
-        }
-    }
-
-    for (module.tables.items) |table| {
-        if (!table.is_import and table.hasInitExpr() and table.init_expr_bytes.len > 0) {
-            try scanExprFuncRefs(table.init_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
-        }
-    }
-
-    for (module.data_segments.items) |seg| {
-        if (seg.kind == .active and seg.offset_expr_bytes.len > 0) {
-            try scanExprFuncRefs(seg.offset_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
-        }
-    }
-
-    var elems_seeded = false;
-    while (true) {
-        if (uses_table and !elems_seeded) {
-            elems_seeded = true;
-            for (module.elem_segments.items) |seg| {
-                for (seg.elem_var_indices.items) |v| {
-                    if (v == .index and v.index != types.invalid_index) {
-                        try markLiveFunc(num_funcs, live, &worklist, allocator, v.index);
-                    }
-                }
-                if (seg.elem_expr_bytes.len > 0) {
-                    try scanExprFuncRefs(seg.elem_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
-                }
-                if (seg.kind == .active and seg.offset_expr_bytes.len > 0) {
-                    try scanExprFuncRefs(seg.offset_expr_bytes, num_funcs, live, &worklist, &uses_table, allocator);
-                }
-            }
-        }
-        const fidx = worklist.pop() orelse {
-            if (uses_table and !elems_seeded) continue;
-            break;
-        };
-        if (fidx < module.num_func_imports or fidx >= num_funcs) continue;
-        const func = module.funcs.items[fidx];
-        if (func.code_bytes.len > 0) {
-            try scanExprFuncRefs(func.code_bytes, num_funcs, live, &worklist, &uses_table, allocator);
-        }
-    }
+    const elems_seeded = try computeLiveFunctions(allocator, module, live);
 
     if (!elems_seeded) {
         for (module.elem_segments.items) |*seg| {
@@ -14909,5 +15052,441 @@ test "Optimizer: cond_br block folding, never-written zeroing, live-interval col
         try testing.expect(!has_ge_u);
         try testing.expect(!has_eqz);
         try testing.expectEqual(@as(usize, 2), lt_u_cnt);
+    }
+}
+
+test "Optimizer: .fast sret/red-zone inlining, fp preservation, multivalue epilogue strip, reachability call_counts, and large-caller caps (#246)" {
+    const allocator = testing.allocator;
+
+    // 1. Multi-caller red-zone sret accessor with loop-tail `unreachable` (`MultiArrayList.slice` shape)
+    //    called by a multivalue wrapper whose `fp` dies before `return` (testing `compactLocals` `fp`
+    //    preservation and multivalue epilogue matching where `global.set 0` precedes return `local.get`s).
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        // type 0: (param i32, i32) -> ()  (sret accessor: sret_ptr, val)
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{ .i32, .i32 }),
+            .results = &.{},
+        } });
+        try mod.type_meta.append(allocator, .{});
+        // type 1: (param i32) -> (result i32, i32)  (multivalue caller)
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = try allocator.dupe(types.ValType, &.{ .i32, .i32 }),
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // func 0: red-zone leaf sret accessor (`global.get 0; sub 16; local.tee 2`, void block with
+        // loop ending in `br 0` followed by dead `unreachable`, stores two i32s to `sret` param 0).
+        const sret_leaf_code = [_]u8{
+            0x23, 0x00, // global.get 0
+            0x41, 16, // i32.const 16
+            0x6b, // i32.sub
+            0x22, 0x02, // local.tee 2 (red-zone fp)
+            0x20, 0x01, // local.get 1
+            0x36, 0x02, 0x00, // i32.store offset=0
+            0x41, 0x00, // i32.const 0
+            0x21, 0x03, // local.set 3 (idx)
+            0x02, 0x40, // block
+            0x03, 0x40, // loop
+            0x20, 0x03, // local.get 3
+            0x41, 0x01, // i32.const 1
+            0x4d, // i32.ge_u
+            0x0d, 0x01, // br_if 1
+            0x20, 0x03, // local.get 3
+            0x41, 0x01, // i32.const 1
+            0x6a, // i32.add
+            0x21, 0x03, // local.set 3
+            0x0c, 0x00, // br 0
+            0x0b, // end loop
+            0x00, // dead unreachable after non-falling-through loop
+            0x0b, // end block
+            0x20, 0x00, // local.get 0 (sret)
+            0x20, 0x02, // local.get 2
+            0x28, 0x02, 0x00, // i32.load offset=0
+            0x36, 0x02, 0x00, // i32.store offset=0
+            0x20, 0x00, // local.get 0 (sret)
+            0x20, 0x01, // local.get 1
+            0x41, 0x07, // i32.const 7
+            0x6a, // i32.add
+            0x36, 0x02, 0x04, // i32.store offset=4
+            0x0f, // return
+            0x0b, // end
+        };
+        var f0: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &sret_leaf_code };
+        try f0.local_types.appendSlice(allocator, &.{ .i32, .i32 });
+        try mod.funcs.append(allocator, f0);
+
+        // func 1 & func 2: two exported multivalue callers so func 0 is multi-caller (`call_count == 2`).
+        // Notice: `fp` (local 2) dies right after loading offset=4, a non-overlapping local 4 is written
+        // afterward, and `local.get sp_save; global.set 0` appears BEFORE the trailing `local.get 3; local.get 4`.
+        const mv_caller_code = [_]u8{
+            0x23, 0x00, // global.get 0
+            0x22, 0x01, // local.tee 1 (sp_save)
+            0x41, 16, // i32.const 16
+            0x6b, // i32.sub
+            0x22, 0x02, // local.tee 2 (fp)
+            0x24, 0x00, // global.set 0
+            0x20, 0x02, // local.get 2 (sret = fp)
+            0x20, 0x00, // local.get 0
+            0x10, 0x00, // call 0 (sret_leaf)
+            0x20, 0x02, // local.get 2
+            0x28, 0x02, 0x00, // i32.load offset=0
+            0x21, 0x03, // local.set 3
+            0x20, 0x02, // local.get 2
+            0x28, 0x02, 0x04, // i32.load offset=4
+            0x21, 0x04, // local.set 4 (non-overlapping after fp's last use!)
+            0x20, 0x01, // local.get 1 (sp_save)
+            0x24, 0x00, // global.set 0 (precedes trailing return value pushes!)
+            0x20, 0x03, // local.get 3
+            0x20, 0x04, // local.get 4
+            0x0f, // return
+            0x0b, // end
+        };
+        for (0..2) |ci| {
+            var fc: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 1 } }, .code_bytes = &mv_caller_code };
+            try fc.local_types.appendSlice(allocator, &.{ .i32, .i32, .i32, .i32 });
+            try mod.funcs.append(allocator, fc);
+            try mod.exports.append(allocator, .{
+                .name = if (ci == 0) "caller_a" else "caller_b",
+                .kind = .func,
+                .var_ = .{ .index = @intCast(ci + 1) },
+            });
+        }
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+
+        // In .small mode, multi-caller red-zone leaf must NOT inline (all 3 funcs remain).
+        const opt_small = try optimize(allocator, wasm, .{ .optimize_mode = .small });
+        defer allocator.free(opt_small);
+        var mod_small = try reader.readModule(allocator, opt_small);
+        defer mod_small.deinit();
+        try testing.expectEqual(@as(usize, 3), mod_small.funcs.items.len);
+
+        // In .fast mode, func 0 inlines into both callers, dead loop-tail unreachable is stripped,
+        // callers' outer `global.set 0` frames are eliminated via SROA, and func 0 is dead-stripped.
+        const opt_fast = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt_fast);
+        var mod_fast = try reader.readModule(allocator, opt_fast);
+        defer mod_fast.deinit();
+        try testing.expectEqual(@as(usize, 2), mod_fast.funcs.items.len);
+        for (mod_fast.funcs.items) |cf| {
+            var p: usize = 0;
+            while (p < cf.code_bytes.len) {
+                const dec = try instr.decode(cf.code_bytes, &p);
+                // Outer `global.set 0` frame and dead `unreachable` must both be gone.
+                try testing.expect(!(dec.prefix == 0 and dec.code == 0x24));
+                try testing.expect(!(dec.prefix == 0 and dec.code == 0x00));
+                try instr.skipImmediates(dec.shape, cf.code_bytes, &p);
+            }
+        }
+    }
+
+    // 2. Red-zone caller safety guard: a caller with a red-zone prologue (`global.get 0; sub; local.tee`
+    //    without `global.set 0`) must NEVER inline a callee that uses `global 0`.
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = try allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // func 0: tiny red-zone leaf using `global.get 0`.
+        const rz_callee = [_]u8{
+            0x23, 0x00, // global.get 0
+            0x41, 16, // i32.const 16
+            0x6b, // i32.sub
+            0x22, 0x01, // local.tee 1
+            0x20, 0x00, // local.get 0
+            0x36, 0x02, 0x00, // i32.store
+            0x20, 0x01, // local.get 1
+            0x28, 0x02, 0x00, // i32.load
+            0x0b, // end
+        };
+        var f0: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &rz_callee };
+        try f0.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f0);
+
+        // func 1: caller with a red-zone prologue (no `global.set 0`) calling func 0.
+        const rz_caller = [_]u8{
+            0x23, 0x00, // global.get 0
+            0x41, 16, // i32.const 16
+            0x6b, // i32.sub
+            0x22, 0x01, // local.tee 1 (red-zone, no global.set 0)
+            0x20, 0x00, // local.get 0
+            0x36, 0x02, 0x00, // i32.store
+            0x20, 0x00, // local.get 0
+            0x10, 0x00, // call 0
+            0x20, 0x01, // local.get 1
+            0x28, 0x02, 0x00, // i32.load
+            0x6a, // i32.add
+            0x0b, // end
+        };
+        var f1: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &rz_caller };
+        try f1.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f1);
+        try mod.exports.append(allocator, .{ .name = "rz_caller", .kind = .func, .var_ = .{ .index = 1 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // Callee must remain out-of-line (2 funcs).
+        try testing.expectEqual(@as(usize, 2), opt_mod.funcs.items.len);
+    }
+
+    // 3. Reachability-aware `call_counts`: when a single-caller wrapper is inlined in Round 0,
+    //    the now-dead wrapper left in `module.funcs` must not inflate `call_counts` in Round 1
+    //    and block single-caller inlining of a `uses_global_set` loop helper in `.fast` mode.
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = try allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // func 0: loop + global.set helper — only eligible when `single_internal` (`call_count == 1`).
+        const single_loop_code = [_]u8{
+            0x23, 0x00, // global.get 0
+            0x22, 0x01, // local.tee 1
+            0x41, 16, 0x6b, // - 16
+            0x24, 0x00, // global.set 0
+            0x03, 0x40, // loop
+            0x20, 0x00, 0x41, 0x01, 0x6b, 0x22, 0x00, // p0 -= 1
+            0x0d, 0x00, // br_if 0
+            0x0b, // end loop
+            0x20, 0x01, 0x24, 0x00, // restore global 0
+            0x20, 0x00, // local.get 0
+            0x0b, // end
+        };
+        var f0: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &single_loop_code };
+        try f0.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f0);
+
+        // func 1: tiny 1-call wrapper calling func 0 (inlined into func 2 in Round 0, becoming dead).
+        const wrapper_code = [_]u8{ 0x20, 0x00, 0x10, 0x00, 0x41, 0x01, 0x6a, 0x0b };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &wrapper_code });
+
+        // func 2: live exported caller calling wrapper (func 1).
+        const caller_code = [_]u8{ 0x20, 0x00, 0x10, 0x01, 0x41, 0x02, 0x6a, 0x0b };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &caller_code });
+        try mod.exports.append(allocator, .{ .name = "live_caller", .kind = .func, .var_ = .{ .index = 2 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // Round 0 inlines func 1 into func 2; Round 1 prunes dead func 1 so func 0 has call_count == 1
+        // and inlines into func 2, leaving only 1 function.
+        try testing.expectEqual(@as(usize, 1), opt_mod.funcs.items.len);
+    }
+
+    // 4. Relaxed `.fast` large-caller caps: a 26-op / ~55 B straight-line helper (`appendAssumeCapacity` shape)
+    //    inlines into a >28 KB caller (branch-free `is_tiny` <= 30 ops, <= 70 B).
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{ .i32, .i32 }),
+            .results = &.{},
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // func 0: 26-op, 55-byte leaf (`ArrayList.appendAssumeCapacity` shape).
+        const append_code = [_]u8{
+            0x20, 0x00, 0x28, 0x02, 0x04, 0x21, 0x02, // len = self.len
+            0x20, 0x00, 0x28, 0x02, 0x08, 0x1a, // _ = self.cap
+            0x20, 0x02, 0x41, 0x01, 0x6a, 0x21, 0x02, // len += 1
+            0x20, 0x00, 0x20, 0x02, 0x36, 0x02, 0x04, // self.len = len
+            0x20, 0x02, 0x41, 0x01, 0x6b, 0x21, 0x02, // idx = len - 1
+            0x20, 0x00, 0x28, 0x02, 0x00, // self.ptr
+            0x20, 0x02, 0x41, 0x02, 0x74, 0x6a, // + (idx << 2)
+            0x20, 0x01, 0x28, 0x02, 0x00, // *item
+            0x36, 0x02, 0x00, // store
+            0x0f, // return
+            0x0b, // end
+        };
+        var f0: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &append_code };
+        try f0.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f0);
+
+        // func 1: >34 KB giant caller calling func 0 twice.
+        var giant_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer giant_buf.deinit(allocator);
+        for (0..5800) |_| {
+            try giant_buf.appendSlice(allocator, &[_]u8{ 0x20, 0x00, 0x28, 0x02, 0x0c, 0x1a });
+        }
+        try giant_buf.appendSlice(allocator, &[_]u8{
+            0x20, 0x00, 0x20, 0x01, 0x10, 0x00,
+            0x20, 0x00, 0x20, 0x01, 0x10, 0x00,
+            0x0b,
+        });
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = giant_buf.items });
+        try mod.exports.append(allocator, .{ .name = "giant_caller", .kind = .func, .var_ = .{ .index = 1 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // `appendAssumeCapacity`-shaped 26-op helper must inline into the >34 KB caller and be dead-stripped.
+        try testing.expectEqual(@as(usize, 1), opt_mod.funcs.items.len);
+    }
+
+    // 5. Regular `.fast` caller cap raised from 16 KB to 28 KB: a >80 B leaf (not `is_tiny`)
+    //    inlines into a ~20 KB caller (`<= 28 KB`), but NOT into a >30 KB giant caller.
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = try allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // func 0: ~114 B, 56-op leaf (exceeds `is_tiny`, eligible for regular `.fast` callers <= 28 KB).
+        var med_leaf: std.ArrayListUnmanaged(u8) = .empty;
+        defer med_leaf.deinit(allocator);
+        try med_leaf.appendSlice(allocator, &[_]u8{ 0x20, 0x00, 0x28, 0x02, 0x00 }); // i32.load 0
+        for (0..18) |k| {
+            // `local.get 0; i32.load offset=(k+1)*4; i32.xor` -> 6 bytes x 18 = 108 B + 5 B + 1 B = 114 B
+            try med_leaf.appendSlice(allocator, &[_]u8{ 0x20, 0x00, 0x28, 0x02, @intCast((k + 1) * 4), 0x73 });
+        }
+        try med_leaf.append(allocator, 0x0b);
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = med_leaf.items });
+
+        // func 1: ~20 KB caller (`16 KB < len <= 28 KB`) -> MUST inline func 0.
+        var mid_caller: std.ArrayListUnmanaged(u8) = .empty;
+        defer mid_caller.deinit(allocator);
+        for (0..3300) |_| {
+            try mid_caller.appendSlice(allocator, &[_]u8{ 0x20, 0x00, 0x28, 0x02, 0x04, 0x1a });
+        }
+        try mid_caller.appendSlice(allocator, &[_]u8{ 0x20, 0x00, 0x10, 0x00, 0x0b });
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = mid_caller.items });
+
+        // func 2: ~31 KB giant caller (`> 28 KB`) -> must NOT inline >80 B func 0.
+        var giant_caller: std.ArrayListUnmanaged(u8) = .empty;
+        defer giant_caller.deinit(allocator);
+        for (0..5200) |_| {
+            try giant_caller.appendSlice(allocator, &[_]u8{ 0x20, 0x00, 0x28, 0x02, 0x04, 0x1a });
+        }
+        try giant_caller.appendSlice(allocator, &[_]u8{ 0x20, 0x00, 0x10, 0x00, 0x0b });
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = giant_caller.items });
+
+        try mod.exports.append(allocator, .{ .name = "mid_caller", .kind = .func, .var_ = .{ .index = 1 } });
+        try mod.exports.append(allocator, .{ .name = "giant_caller", .kind = .func, .var_ = .{ .index = 2 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // func 0 stays alive because giant_caller still calls it, while mid_caller has 0 calls remaining.
+        try testing.expectEqual(@as(usize, 3), opt_mod.funcs.items.len);
+        const mid_bytes = opt_mod.funcs.items[1].code_bytes;
+        var mid_calls: usize = 0;
+        var p: usize = 0;
+        while (p < mid_bytes.len) {
+            const dec = try instr.decode(mid_bytes, &p);
+            if (dec.prefix == 0 and (dec.code == 0x10 or dec.code == 0x12)) mid_calls += 1;
+            try instr.skipImmediates(dec.shape, mid_bytes, &p);
+        }
+        try testing.expectEqual(@as(usize, 0), mid_calls);
+
+        const giant_bytes = opt_mod.funcs.items[2].code_bytes;
+        var giant_calls: usize = 0;
+        p = 0;
+        while (p < giant_bytes.len) {
+            const dec = try instr.decode(giant_bytes, &p);
+            if (dec.prefix == 0 and (dec.code == 0x10 or dec.code == 0x12)) giant_calls += 1;
+            try instr.skipImmediates(dec.shape, giant_bytes, &p);
+        }
+        try testing.expectEqual(@as(usize, 1), giant_calls);
+    }
+
+    // 6. Bloat guard: multi-caller red-zone helpers with early returns / `br_table` (e.g. Syscall.finish, popV128)
+    //    must NOT inline in `.fast` mode.
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = try allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // func 0: red-zone helper with early return (`has_early_return == true`).
+        const eret_rz_code = [_]u8{
+            0x23, 0x00, 0x41, 16, 0x6b, 0x22, 0x01, // red-zone fp = sp - 16
+            0x20, 0x00, 0x36, 0x02, 0x00, // store p0
+            0x02, 0x40, // block
+            0x20, 0x00, 0x0d, 0x00, // br_if 0
+            0x41, 0x00, 0x0f, // return 0 (early return!)
+            0x0b, // end block
+            0x20, 0x01, 0x28, 0x02, 0x00, // load fp[0]
+            0x41, 0x01, 0x6a, // + 1
+            0x0b, // end
+        };
+        var f0: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &eret_rz_code };
+        try f0.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f0);
+
+        const caller_code = [_]u8{ 0x20, 0x00, 0x10, 0x00, 0x20, 0x00, 0x10, 0x00, 0x6a, 0x0b };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &caller_code });
+        try mod.exports.append(allocator, .{ .name = "caller", .kind = .func, .var_ = .{ .index = 1 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        // Early-return multi-caller red-zone helper stays out-of-line (2 funcs).
+        try testing.expectEqual(@as(usize, 2), opt_mod.funcs.items.len);
     }
 }
