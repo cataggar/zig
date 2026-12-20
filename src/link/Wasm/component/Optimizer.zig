@@ -107,6 +107,11 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
     @memset(locals_compacted, false);
 
     var has_simd_cache: ?bool = null;
+    var ro_callee_cache = allocator.alloc(u8, module.funcs.items.len) catch return error.OutOfMemory;
+    defer allocator.free(ro_callee_cache);
+    @memset(ro_callee_cache, 0);
+    var param_range_cache: ParamRangeCache = .empty;
+    defer param_range_cache.deinit(allocator);
     var func_arena_state = std.heap.ArenaAllocator.init(allocator);
     defer func_arena_state.deinit();
 
@@ -114,7 +119,22 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
         const func = &module.funcs.items[i];
         if (func.is_import or func.code_bytes.len == 0) continue;
         defer _ = func_arena_state.reset(.{ .retain_with_limit = 1024 * 1024 });
-        if (try optimizeFuncBody(allocator, func_arena_state.allocator(), module, func, options.optimize_mode, false, &has_simd_cache)) {
+        if (try optimizeFuncBody(allocator, func_arena_state.allocator(), module, func, options.optimize_mode, false, &has_simd_cache, ro_callee_cache, &param_range_cache)) {
+            locals_compacted[i] = true;
+        }
+    }
+
+    // Post-Round-0 read-only stack-copy call elision sweep: now that all internal callees
+    // have been optimized, re-check only functions still containing `memory.copy` (`0xfc 0x0a`)
+    // so callers ordered before their callees benefit from exact callee parameter ranges.
+    param_range_cache.clearRetainingCapacity();
+    @memset(ro_callee_cache, 0);
+    for (module.num_func_imports..module.funcs.items.len) |i| {
+        const func = &module.funcs.items[i];
+        if (func.is_import or func.code_bytes.len == 0) continue;
+        if (std.mem.indexOf(u8, func.code_bytes, &.{ 0xfc, 0x0a, 0x00, 0x00 }) == null) continue;
+        defer _ = func_arena_state.reset(.{ .retain_with_limit = 1024 * 1024 });
+        if (try runPostRound0RoCopyElision(allocator, func_arena_state.allocator(), module, func, options.optimize_mode, ro_callee_cache, &param_range_cache)) {
             locals_compacted[i] = true;
         }
     }
@@ -131,10 +151,12 @@ pub fn optimizeModule(allocator: std.mem.Allocator, module: *Mod.Module, options
             @memset(modified_funcs, false);
             const any_inlined = try inlineTrivialFunctions(allocator, module, options.optimize_mode, round > 0, modified_funcs);
             if (!any_inlined) break;
+            param_range_cache.clearRetainingCapacity();
             for (module.num_func_imports..module.funcs.items.len) |i| {
                 if (modified_funcs[i]) {
+                    ro_callee_cache[i] = 0;
                     defer _ = func_arena_state.reset(.{ .retain_with_limit = 1024 * 1024 });
-                    if (try optimizeFuncBody(allocator, func_arena_state.allocator(), module, &module.funcs.items[i], options.optimize_mode, true, &has_simd_cache)) {
+                    if (try optimizeFuncBody(allocator, func_arena_state.allocator(), module, &module.funcs.items[i], options.optimize_mode, true, &has_simd_cache, ro_callee_cache, &param_range_cache)) {
                         locals_compacted[i] = true;
                     }
                 }
@@ -821,6 +843,8 @@ fn optimizeFuncBody(
     optimize_mode: OptimizeMode,
     is_post_inline: bool,
     has_simd_cache: *?bool,
+    ro_callee_cache: []u8,
+    param_range_cache: *ParamRangeCache,
 ) Error!bool {
     const is_64 = moduleIsMemory64(module);
 
@@ -835,7 +859,8 @@ fn optimizeFuncBody(
         var changed = false;
         if (eliminateLeafStackCopy(&root_list, is_64)) changed = true;
         if (try forwardDeadStackCopyLoads(arena, &root_list, is_64)) changed = true;
-        if (try forwardAndEliminateMemoryOps(allocator, arena, &root_list, is_64)) changed = true;
+        if (try eliminateReadOnlyStackCopyCalls(allocator, arena, module, func, &root_list, is_64, ro_callee_cache, param_range_cache)) changed = true;
+        if (try forwardAndEliminateMemoryOps(allocator, arena, module, func, &root_list, is_64)) changed = true;
         if (try simplifyLocals(allocator, arena, module, func, &root_list, optimize_mode)) changed = true;
         if (try foldConstants(arena, &root_list, optimize_mode)) changed = true;
         if (try foldDerivedPtrOffsets(allocator, arena, module, func, &root_list, is_post_inline, is_64, &had_offset_fold)) {
@@ -844,7 +869,7 @@ fn optimizeFuncBody(
         }
         if (try scalarizeShadowStackSlots(arena, module, func, &root_list, is_post_inline, is_64, had_offset_fold)) changed = true;
         if (try hoistLoopInvariantCode(arena, module, func, &root_list, optimize_mode, is_64)) changed = true;
-        if (try simplifyControlFlow(arena, &root_list)) changed = true;
+        if (try simplifyControlFlow(arena, module, &root_list)) changed = true;
         if (eliminateDeadCode(&root_list)) changed = true;
         if (changed) {
             coalesced_once = false;
@@ -857,8 +882,63 @@ fn optimizeFuncBody(
         }
     }
 
-    _ = try outlineSharedShadowStackEpilogue(arena, module, func, &root_list, is_64);
+    if (try outlineAndMergeSharedExits(arena, module, func, &root_list, is_64)) {
+        // Post-outline cleanup folds `block { <cond>; br_if 0; br @err_C }` into
+        // `<cond>; i32.eqz; br_if @err_C`, inverts comparisons, and forwards newly adjacent loads.
+        for (0..2) |_| {
+            var post_changed = false;
+            if (try simplifyControlFlow(arena, module, &root_list)) post_changed = true;
+            if (try foldConstants(arena, &root_list, optimize_mode)) post_changed = true;
+            if (try forwardAndEliminateMemoryOps(allocator, arena, module, func, &root_list, is_64)) post_changed = true;
+            if (try simplifyLocals(allocator, arena, module, func, &root_list, optimize_mode)) post_changed = true;
+            if (eliminateDeadCode(&root_list)) post_changed = true;
+            if (!post_changed) break;
+        }
+    }
 
+    const compacted = compactLocals(arena, module, func, &root_list, is_64) catch return error.OutOfMemory;
+
+    var out_buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out_buf.deinit(allocator);
+    try encodeInstrList(allocator, root_list.items, &out_buf);
+    out_buf.append(allocator, 0x0b) catch return error.OutOfMemory;
+
+    const new_bytes = out_buf.toOwnedSlice(allocator) catch return error.OutOfMemory;
+    if (func.owns_code_bytes and func.code_bytes.len > 0) {
+        allocator.free(func.code_bytes);
+    }
+    func.code_bytes = new_bytes;
+    func.owns_code_bytes = true;
+    return compacted;
+}
+
+fn runPostRound0RoCopyElision(
+    allocator: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    module: *Mod.Module,
+    func: *Mod.Func,
+    optimize_mode: OptimizeMode,
+    ro_callee_cache: []u8,
+    param_range_cache: *ParamRangeCache,
+) Error!bool {
+    const is_64 = moduleIsMemory64(module);
+    var pos: usize = 0;
+    var root_list: InstrList = .empty;
+    const end_kind = try parseInstrBlock(arena, func.code_bytes, &pos, false, &root_list);
+    if (end_kind != .end or pos != func.code_bytes.len) return error.InvalidInput;
+
+    if (!try eliminateReadOnlyStackCopyCalls(allocator, arena, module, func, &root_list, is_64, ro_callee_cache, param_range_cache)) {
+        return false;
+    }
+
+    for (0..2) |_| {
+        var changed = false;
+        if (try forwardAndEliminateMemoryOps(allocator, arena, module, func, &root_list, is_64)) changed = true;
+        if (try simplifyLocals(allocator, arena, module, func, &root_list, optimize_mode)) changed = true;
+        if (try simplifyControlFlow(arena, module, &root_list)) changed = true;
+        if (eliminateDeadCode(&root_list)) changed = true;
+        if (!changed) break;
+    }
     const compacted = compactLocals(arena, module, func, &root_list, is_64) catch return error.OutOfMemory;
 
     var out_buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -1244,8 +1324,10 @@ fn matchStackFrameCopyAt(slice: []const Instr, idx: usize, fp: u32, is_64: bool)
                 if (seq_chunks == 0) {
                     seq_base_src = load_acc.offset;
                     seq_base_dst = st_acc.offset;
-                } else if (load_acc.offset != seq_base_src + seq_len or st_acc.offset != seq_base_dst + seq_len) {
-                    break;
+                } else {
+                    const exp_src = std.math.add(u64, seq_base_src, seq_len) catch break;
+                    const exp_dst = std.math.add(u64, seq_base_dst, seq_len) catch break;
+                    if (load_acc.offset != exp_src or st_acc.offset != exp_dst) break;
                 }
                 seq_len += load_acc.size;
                 prev_size = load_acc.size;
@@ -1287,8 +1369,9 @@ fn matchStackFrameCopyAt(slice: []const Instr, idx: usize, fp: u32, is_64: bool)
             if (!valid_load) break;
             if (max_chunks == 0) {
                 base_src_off = load_acc.offset;
-            } else if (load_acc.offset != base_src_off + running_len) {
-                break;
+            } else {
+                const exp_src = std.math.add(u64, base_src_off, running_len) catch break;
+                if (load_acc.offset != exp_src) break;
             }
             chunks[max_chunks] = .{
                 .opcode = load_acc.opcode,
@@ -1314,7 +1397,11 @@ fn matchStackFrameCopyAt(slice: []const Instr, idx: usize, fp: u32, is_64: bool)
                     stores_ok = false;
                     break;
                 };
-                if (st_acc.mem_idx != 0 or st_acc.offset != base_dst_off + chunk.rel_off) {
+                const exp_dst = std.math.add(u64, base_dst_off, chunk.rel_off) catch {
+                    stores_ok = false;
+                    break;
+                };
+                if (st_acc.mem_idx != 0 or st_acc.offset != exp_dst) {
                     stores_ok = false;
                     break;
                 }
@@ -3889,9 +3976,22 @@ fn applyMemClobberEvents(
     }
 }
 
+fn loadResultValType(access: MemAccessInfo) ?types.ValType {
+    return switch (access.opcode) {
+        0x28, 0x2c, 0x2d, 0x2e, 0x2f => .i32,
+        0x29, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35 => .i64,
+        0x2a => .f32,
+        0x2b => .f64,
+        0xfd => if (access.simd_sub == 0x00) .v128 else null,
+        else => null,
+    };
+}
+
 fn forwardAndEliminateMemBlock(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
+    module: *const Mod.Module,
+    func: *Mod.Func,
     list: *InstrList,
     active: *std.ArrayListUnmanaged(TrackedMemEntry),
     mem_events: ?*std.ArrayListUnmanaged(MemClobberEvent),
@@ -3907,6 +4007,9 @@ fn forwardAndEliminateMemBlock(
     defer pending_stores.deinit(gpa);
     var any_nop_store = false;
     var just_loaded: ?struct { base_local: u32, access: MemAccessInfo } = null;
+    var last_unteed_load: ?struct { load_out_idx: usize, base_local: u32, access: MemAccessInfo } = null;
+
+    const param_count: usize = if (getFuncSignature(module, func)) |sig| sig.params.len else 0;
 
     var i: usize = 0;
     while (i < list.items.len) : (i += 1) {
@@ -3955,14 +4058,57 @@ fn forwardAndEliminateMemBlock(
                     }
                     if (forwarded) continue;
 
+                    // Straight-line duplicate untee'd load forwarding:
+                    // e.g. `local.get 0; i32.load 4748; i32.eqz; br_if @err; local.get 0; i32.load 4748`
+                    // becomes `local.get 0; i32.load 4748; local.tee $tmp; i32.eqz; br_if @err; local.get $tmp`.
+                    if (last_unteed_load) |ul| {
+                        if (ul.base_local == base_local and
+                            ul.access.opcode == load_acc.opcode and
+                            ul.access.simd_sub == load_acc.simd_sub and
+                            ul.access.offset == load_acc.offset and
+                            ul.access.size == load_acc.size and
+                            param_count + func.local_types.items.len < 512)
+                        {
+                            if (loadResultValType(load_acc)) |vt| {
+                                const tmp_local = try allocateScratchLocal(module, func, vt);
+                                const insert_pos = ul.load_out_idx + 1;
+                                out.insert(arena, insert_pos, .{ .local_tee = tmp_local }) catch return error.OutOfMemory;
+                                for (pending_stores.items) |*ps| {
+                                    if (ps.out_idx >= insert_pos) ps.out_idx += 1;
+                                }
+                                out.items[out.items.len - 1] = .{ .local_get = tmp_local };
+                                active.append(gpa, .{
+                                    .base_local = base_local,
+                                    .offset = load_acc.offset,
+                                    .size = load_acc.size,
+                                    .opcode = load_acc.opcode,
+                                    .simd_sub = load_acc.simd_sub,
+                                    .val_instr = .{ .local_get = tmp_local },
+                                    .is_from_store = false,
+                                }) catch return error.OutOfMemory;
+                                last_unteed_load = null;
+                                changed = true;
+                                continue;
+                            }
+                        }
+                    }
+
                     out.append(arena, inst) catch return error.OutOfMemory;
                     just_loaded = .{ .base_local = base_local, .access = load_acc };
+                    const next_is_drop = i + 1 < list.items.len and
+                        list.items[i + 1] == .raw and
+                        list.items[i + 1].raw.len == 1 and
+                        list.items[i + 1].raw[0] == 0x1a;
+                    if (!next_is_drop and loadResultValType(load_acc) != null) {
+                        last_unteed_load = .{ .load_out_idx = out.items.len - 1, .base_local = base_local, .access = load_acc };
+                    }
                     continue;
                 }
             }
         }
 
         if (decodeStoreAccess(inst)) |store_acc| {
+            last_unteed_load = null;
             if (store_acc.mem_idx == 0 and out.items.len >= 2 and
                 out.items[out.items.len - 2] == .local_get and
                 isForwardableMemVal(out.items[out.items.len - 1], out.items[out.items.len - 2].local_get))
@@ -4075,6 +4221,9 @@ fn forwardAndEliminateMemBlock(
 
         switch (inst) {
             .local_set => |x| {
+                if (prev_loaded != null or (last_unteed_load != null and last_unteed_load.?.base_local == x)) {
+                    last_unteed_load = null;
+                }
                 if (mem_events) |ev| ev.append(gpa, .{ .local_write = x }) catch return error.OutOfMemory;
                 invalidateMemEntriesForLocal(active, x);
                 for (pending_stores.items) |*ps| {
@@ -4097,6 +4246,9 @@ fn forwardAndEliminateMemBlock(
                 out.append(arena, inst) catch return error.OutOfMemory;
             },
             .local_tee => |x| {
+                if (prev_loaded != null or (last_unteed_load != null and last_unteed_load.?.base_local == x)) {
+                    last_unteed_load = null;
+                }
                 if (mem_events) |ev| ev.append(gpa, .{ .local_write = x }) catch return error.OutOfMemory;
                 invalidateMemEntriesForLocal(active, x);
                 for (pending_stores.items) |*ps| {
@@ -4119,6 +4271,7 @@ fn forwardAndEliminateMemBlock(
                 out.append(arena, inst) catch return error.OutOfMemory;
             },
             .block => |b_in| {
+                last_unteed_load = null;
                 for (pending_stores.items) |*ps| ps.active = false;
                 var b = b_in;
                 var blk_active: std.ArrayListUnmanaged(TrackedMemEntry) = if (active.items.len > 0)
@@ -4135,7 +4288,7 @@ fn forwardAndEliminateMemBlock(
                 else
                     null;
                 const ev_start = if (child_ev) |ev| ev.items.len else 0;
-                if (try forwardAndEliminateMemBlock(gpa, arena, &b.body, &blk_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
+                if (try forwardAndEliminateMemBlock(gpa, arena, module, func, &b.body, &blk_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
                     changed = true;
                 }
                 if (child_ev) |ev| {
@@ -4144,6 +4297,7 @@ fn forwardAndEliminateMemBlock(
                 out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
             },
             .if_ => |if_in| {
+                last_unteed_load = null;
                 for (pending_stores.items) |*ps| ps.active = false;
                 var if_inst = if_in;
                 var local_ev: std.ArrayListUnmanaged(MemClobberEvent) = .empty;
@@ -4161,7 +4315,7 @@ fn forwardAndEliminateMemBlock(
                     else
                         .empty;
                     defer then_active.deinit(gpa);
-                    if (try forwardAndEliminateMemBlock(gpa, arena, &if_inst.then_body, &then_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
+                    if (try forwardAndEliminateMemBlock(gpa, arena, module, func, &if_inst.then_body, &then_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
                         changed = true;
                     }
                 }
@@ -4171,7 +4325,7 @@ fn forwardAndEliminateMemBlock(
                     else
                         .empty;
                     defer else_active.deinit(gpa);
-                    if (try forwardAndEliminateMemBlock(gpa, arena, &if_inst.else_body, &else_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
+                    if (try forwardAndEliminateMemBlock(gpa, arena, module, func, &if_inst.else_body, &else_active, child_ev, non_escaping_fp, skip_exact_fp_store_forward, false)) {
                         changed = true;
                     }
                 }
@@ -4181,6 +4335,7 @@ fn forwardAndEliminateMemBlock(
                 out.append(arena, .{ .if_ = if_inst }) catch return error.OutOfMemory;
             },
             .loop => |lp_in| {
+                last_unteed_load = null;
                 for (pending_stores.items) |*ps| ps.active = false;
                 var lp = lp_in;
                 if (active.items.len > 0) {
@@ -4191,16 +4346,22 @@ fn forwardAndEliminateMemBlock(
                 else
                     .empty;
                 defer lp_active.deinit(gpa);
-                if (try forwardAndEliminateMemBlock(gpa, arena, &lp.body, &lp_active, mem_events, non_escaping_fp, skip_exact_fp_store_forward, false)) {
+                if (try forwardAndEliminateMemBlock(gpa, arena, module, func, &lp.body, &lp_active, mem_events, non_escaping_fp, skip_exact_fp_store_forward, false)) {
                     changed = true;
                 }
                 out.append(arena, .{ .loop = lp }) catch return error.OutOfMemory;
             },
-            .br, .br_if, .br_table, .return_, .unreachable_ => {
+            .br_if => {
+                for (pending_stores.items) |*ps| ps.active = false;
+                out.append(arena, inst) catch return error.OutOfMemory;
+            },
+            .br, .br_table, .return_, .unreachable_ => {
+                last_unteed_load = null;
                 for (pending_stores.items) |*ps| ps.active = false;
                 out.append(arena, inst) catch return error.OutOfMemory;
             },
             .call, .return_call, .return_call_indirect => {
+                last_unteed_load = null;
                 if (mem_events) |ev| ev.append(gpa, .call) catch return error.OutOfMemory;
                 for (pending_stores.items) |*ps| {
                     if (!(non_escaping_fp != null and ps.base_local == non_escaping_fp.?)) {
@@ -4213,6 +4374,7 @@ fn forwardAndEliminateMemBlock(
             .raw => |r| {
                 if (r.len > 0) switch (r[0]) {
                     0x10, 0x11, 0x12, 0x13, 0x14, 0x15 => {
+                        last_unteed_load = null;
                         if (mem_events) |ev| ev.append(gpa, .call) catch return error.OutOfMemory;
                         for (pending_stores.items) |*ps| {
                             if (!(non_escaping_fp != null and ps.base_local == non_escaping_fp.?)) {
@@ -4222,6 +4384,7 @@ fn forwardAndEliminateMemBlock(
                         invalidateMemEntriesForCall(active, non_escaping_fp);
                     },
                     0x40, 0xfb, 0xfe => {
+                        last_unteed_load = null;
                         if (mem_events) |ev| ev.append(gpa, .barrier) catch return error.OutOfMemory;
                         for (pending_stores.items) |*ps| ps.active = false;
                         active.clearRetainingCapacity();
@@ -4230,6 +4393,7 @@ fn forwardAndEliminateMemBlock(
                         var p: usize = 1;
                         const sub = readU32(r, &p) catch 0xff;
                         if (sub >= 0x08 and sub <= 0x0b) {
+                            last_unteed_load = null;
                             if (mem_events) |ev| ev.append(gpa, .barrier) catch return error.OutOfMemory;
                             for (pending_stores.items) |*ps| ps.active = false;
                             active.clearRetainingCapacity();
@@ -4241,6 +4405,7 @@ fn forwardAndEliminateMemBlock(
                         if (sub >= 0x54 and sub <= 0x5b) {
                             for (pending_stores.items) |*ps| ps.active = false;
                             if (sub >= 0x58) {
+                                last_unteed_load = null;
                                 if (mem_events) |ev| ev.append(gpa, .barrier) catch return error.OutOfMemory;
                                 active.clearRetainingCapacity();
                             }
@@ -4288,7 +4453,14 @@ fn forwardAndEliminateMemBlock(
     return changed;
 }
 
-fn forwardAndEliminateMemoryOps(gpa: std.mem.Allocator, arena: std.mem.Allocator, root_list: *InstrList, is_64: bool) Error!bool {
+fn forwardAndEliminateMemoryOps(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    module: *const Mod.Module,
+    func: *Mod.Func,
+    root_list: *InstrList,
+    is_64: bool,
+) Error!bool {
     var active: std.ArrayListUnmanaged(TrackedMemEntry) = .empty;
     defer active.deinit(gpa);
     if (detectShadowStackFrame(root_list.items, is_64)) |frame| {
@@ -4318,6 +4490,8 @@ fn forwardAndEliminateMemoryOps(gpa: std.mem.Allocator, arena: std.mem.Allocator
         const mem_changed = try forwardAndEliminateMemBlock(
             gpa,
             arena,
+            module,
+            func,
             &body_list,
             &active,
             null,
@@ -4350,8 +4524,1807 @@ fn forwardAndEliminateMemoryOps(gpa: std.mem.Allocator, arena: std.mem.Allocator
     }
 
     const self_off_changed = try foldSelfOffsetStores(arena, root_list, null, null, is_64);
-    const mem_changed = try forwardAndEliminateMemBlock(gpa, arena, root_list, &active, null, null, false, false);
+    const mem_changed = try forwardAndEliminateMemBlock(gpa, arena, module, func, root_list, &active, null, null, false, false);
     return self_off_changed or mem_changed;
+}
+
+// ── Read-Only Stack-Copy Call Elision ────────────────────────────────────
+
+const ParamAccessRange = struct {
+    has_read: bool = false,
+    read_min: u64 = std.math.maxInt(u64),
+    read_max_end: u64 = 0,
+    has_write: bool = false,
+    write_min: u64 = std.math.maxInt(u64),
+    write_max_end: u64 = 0,
+    /// True if the callee inspects pointer identity (e.g. `param == K` or `eqz(param)`).
+    /// Safe for disjoint-callee range bounds, but forbids substituting `fp` -> `src`.
+    has_ptr_cmp: bool = false,
+    /// True if the callee performs any memory load not provably rooted in `param_idx`
+    /// (e.g. via `global.get 0`, another parameter, or a constant address).
+    has_other_mem_load: bool = false,
+
+    fn addRead(self: *ParamAccessRange, off: u64, size: u64) void {
+        if (size == 0) return;
+        self.has_read = true;
+        if (off < self.read_min) self.read_min = off;
+        const end = off +| size;
+        if (end > self.read_max_end) self.read_max_end = end;
+    }
+
+    fn addWrite(self: *ParamAccessRange, off: u64, size: u64) void {
+        if (size == 0) return;
+        self.has_write = true;
+        if (off < self.write_min) self.write_min = off;
+        const end = off +| size;
+        if (end > self.write_max_end) self.write_max_end = end;
+    }
+
+    fn mergeShifted(self: *ParamAccessRange, other: ParamAccessRange, shift: u64) void {
+        if (other.has_read) {
+            self.has_read = true;
+            const lo = other.read_min +| shift;
+            const hi = other.read_max_end +| shift;
+            if (lo < self.read_min) self.read_min = lo;
+            if (hi > self.read_max_end) self.read_max_end = hi;
+        }
+        if (other.has_write) {
+            self.has_write = true;
+            const lo = other.write_min +| shift;
+            const hi = other.write_max_end +| shift;
+            if (lo < self.write_min) self.write_min = lo;
+            if (hi > self.write_max_end) self.write_max_end = hi;
+        }
+        if (other.has_ptr_cmp) self.has_ptr_cmp = true;
+        if (other.has_other_mem_load) self.has_other_mem_load = true;
+    }
+};
+
+const ParamRangeCache = std.AutoHashMapUnmanaged(u64, ?ParamAccessRange);
+
+/// Allowlist-based check proving a direct internal function performs zero memory stores,
+/// bulk writes, atomics, global/table writes, or nested calls.
+fn isFuncReadOnly(module: *const Mod.Module, fidx: u32, cache: []u8) bool {
+    if (fidx >= module.funcs.items.len) return false;
+    const func = &module.funcs.items[fidx];
+    if (func.is_import or func.code_bytes.len == 0) return false;
+    if (fidx < cache.len and cache[fidx] != 0) return cache[fidx] == 1;
+
+    var ro = true;
+    var pos: usize = 0;
+    const bytes = func.code_bytes;
+    while (pos < bytes.len) {
+        const b = bytes[pos];
+        switch (b) {
+            0x00, 0x01, 0x05, 0x0b, 0x0f, 0x1a, 0x1b, 0x45...0xc4, 0xd1 => {
+                pos += 1;
+            },
+            0x02, 0x03, 0x04 => {
+                pos += 1;
+                _ = readBlockTypeBytes(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+            },
+            0x0c, 0x0d, 0x20...0x23, 0x3f, 0xd2 => {
+                pos += 1;
+                _ = readU32(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+            },
+            0x0e => {
+                pos += 1;
+                const count = readU32(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+                for (0..@as(usize, count) + 1) |_| {
+                    _ = readU32(bytes, &pos) catch {
+                        ro = false;
+                        break;
+                    };
+                }
+                if (!ro) break;
+            },
+            0x1c => {
+                pos += 1;
+                const count = readU32(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+                pos += count;
+                if (pos > bytes.len) {
+                    ro = false;
+                    break;
+                }
+            },
+            0x28...0x35 => {
+                pos += 1;
+                const align_flags = readU32(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+                if ((align_flags & 0x40) != 0) {
+                    _ = readU32(bytes, &pos) catch {
+                        ro = false;
+                        break;
+                    };
+                }
+                _ = readU64(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+            },
+            0x41 => {
+                pos += 1;
+                _ = readS32(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+            },
+            0x42 => {
+                pos += 1;
+                _ = readS64(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+            },
+            0x43 => {
+                pos += 5;
+                if (pos > bytes.len) {
+                    ro = false;
+                    break;
+                }
+            },
+            0x44 => {
+                pos += 9;
+                if (pos > bytes.len) {
+                    ro = false;
+                    break;
+                }
+            },
+            0xd0 => {
+                pos += 1;
+                _ = readS33(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+            },
+            0xfc => {
+                pos += 1;
+                const sub = readU32(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+                switch (sub) {
+                    0x00...0x07, 0x13...0x16 => {},
+                    else => {
+                        ro = false;
+                        break;
+                    },
+                }
+            },
+            0xfd => {
+                const decoded = instr.decode(bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+                if (decoded.code == 0x0b or (decoded.code >= 0x58 and decoded.code <= 0x5b)) {
+                    ro = false;
+                    break;
+                }
+                instr.skipImmediates(decoded.shape, bytes, &pos) catch {
+                    ro = false;
+                    break;
+                };
+            },
+            else => {
+                ro = false;
+                break;
+            },
+        }
+    }
+
+    if (fidx < cache.len) cache[fidx] = if (ro) 1 else 2;
+    return ro;
+}
+
+fn matchBasePtrExprEnd(slice: []const Instr, end_idx: usize, base_local: u32, is_64: bool) ?struct { start_idx: usize, offset: u64 } {
+    if (end_idx == 0) return null;
+    if (slice[end_idx - 1] == .local_get and slice[end_idx - 1].local_get == base_local) {
+        return .{ .start_idx = end_idx - 1, .offset = 0 };
+    }
+    const add_op = ptrAddOp(is_64);
+    if (end_idx >= 3 and
+        slice[end_idx - 1] == .numeric_op and slice[end_idx - 1].numeric_op == add_op and
+        slice[end_idx - 3] == .local_get and slice[end_idx - 3].local_get == base_local)
+    {
+        if (matchPtrConst(slice[end_idx - 2], is_64)) |off_c| {
+            if (off_c >= 0) {
+                return .{ .start_idx = end_idx - 3, .offset = @intCast(off_c) };
+            }
+        }
+    }
+    return null;
+}
+
+fn matchBasePtrExprExact(slice: []const Instr, base_local: u32, is_64: bool) ?u64 {
+    const m = matchBasePtrExprEnd(slice, slice.len, base_local, is_64) orelse return null;
+    if (m.start_idx != 0) return null;
+    return m.offset;
+}
+
+fn findParamValExprStart(module: *const Mod.Module, slice: []const Instr, end_pos: usize) ?usize {
+    if (end_pos == 0) return null;
+    var needed: isize = 1;
+    var pos: usize = end_pos;
+    while (pos > 0) {
+        pos -= 1;
+        if (pos < end_pos - 1 and slice[pos] == .nop) continue;
+        const eff: struct { pops: isize, pushes: isize } = switch (slice[pos]) {
+            .block => |b| blk: {
+                const ar = blockTypeArity(module, b.block_type) orelse return null;
+                if (ar.params != 0 or ar.results != 1) return null;
+                break :blk .{ .pops = 0, .pushes = 1 };
+            },
+            .if_ => |if_inst| blk: {
+                const ar = blockTypeArity(module, if_inst.block_type) orelse return null;
+                if (ar.params != 0 or ar.results != 1) return null;
+                break :blk .{ .pops = 1, .pushes = 1 };
+            },
+            else => blk: {
+                const e = valExprStackEffect(slice[pos], null) orelse return null;
+                break :blk .{ .pops = e.pops, .pushes = e.pushes };
+            },
+        };
+        if (eff.pushes == 0) return null;
+        needed = needed - eff.pushes + eff.pops;
+        if (needed == 0) return pos;
+    }
+    return null;
+}
+
+fn scanParamAccessInSlice(
+    gpa: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    module: *const Mod.Module,
+    slice: []const Instr,
+    param_idx: u32,
+    depth: u32,
+    is_64: bool,
+    visiting: *[4]u64,
+    visiting_len: usize,
+    cache: *ParamRangeCache,
+    range: *ParamAccessRange,
+) Error!bool {
+    const accounted = scratch.alloc(bool, slice.len) catch return error.OutOfMemory;
+    @memset(accounted, false);
+
+    for (slice, 0..) |inst, i| {
+        switch (inst) {
+            .local_set => |x| if (x == param_idx) return false,
+            .local_tee => |x| if (x == param_idx) return false,
+            .block => |b| {
+                if (!try scanParamAccessInSlice(gpa, scratch, module, b.body.items, param_idx, depth, is_64, visiting, visiting_len, cache, range)) return false;
+            },
+            .loop => |l| {
+                if (!try scanParamAccessInSlice(gpa, scratch, module, l.body.items, param_idx, depth, is_64, visiting, visiting_len, cache, range)) return false;
+            },
+            .if_ => |if_inst| {
+                if (!try scanParamAccessInSlice(gpa, scratch, module, if_inst.then_body.items, param_idx, depth, is_64, visiting, visiting_len, cache, range)) return false;
+                if (if_inst.has_else and !try scanParamAccessInSlice(gpa, scratch, module, if_inst.else_body.items, param_idx, depth, is_64, visiting, visiting_len, cache, range)) return false;
+            },
+            .numeric_op => |op| {
+                // Pointer null/constant comparison does not read/write memory or escape the pointer,
+                // but does depend on pointer identity (tracked via `has_ptr_cmp`).
+                if (op == 0x45 or op == 0x50) { // i32.eqz / i64.eqz
+                    if (i >= 1 and slice[i - 1] == .local_get and slice[i - 1].local_get == param_idx) {
+                        accounted[i - 1] = true;
+                        range.has_ptr_cmp = true;
+                    }
+                } else if (op == 0x46 or op == 0x47 or op == 0x51 or op == 0x52) { // eq / ne
+                    if (i >= 2 and slice[i - 2] == .local_get and slice[i - 2].local_get == param_idx and matchPtrConst(slice[i - 1], is_64) != null) {
+                        accounted[i - 2] = true;
+                        range.has_ptr_cmp = true;
+                    }
+                }
+            },
+            .call => |sub_fidx| {
+                var matched_param_arg = false;
+                if (sub_fidx < module.funcs.items.len) {
+                    if (getFuncSignature(module, &module.funcs.items[sub_fidx])) |sig| {
+                        var arg_end = i;
+                        var k = sig.params.len;
+                        while (k > 0) {
+                            k -= 1;
+                            const arg_start = findParamValExprStart(module, slice, arg_end) orelse break;
+                            const arg_slice = slice[arg_start..arg_end];
+                            if (matchBasePtrExprExact(arg_slice, param_idx, is_64)) |off| {
+                                const sub_range = (try analyzeCalleeParamRange(gpa, module, sub_fidx, @intCast(k), depth + 1, is_64, visiting, visiting_len, cache)) orelse return false;
+                                range.mergeShifted(sub_range, off);
+                                accounted[arg_start] = true;
+                                matched_param_arg = true;
+                            }
+                            arg_end = arg_start;
+                        }
+                    }
+                }
+                if (!matched_param_arg) range.has_other_mem_load = true;
+            },
+            .return_call, .return_call_indirect => {
+                range.has_other_mem_load = true;
+            },
+            else => {
+                if (decodeLoadAccess(inst)) |load_acc| {
+                    var matched_param = false;
+                    if (load_acc.mem_idx == 0) {
+                        if (matchBasePtrExprEnd(slice, i, param_idx, is_64)) |m| {
+                            range.addRead(m.offset +| load_acc.offset, load_acc.size);
+                            accounted[m.start_idx] = true;
+                            matched_param = true;
+                        }
+                    }
+                    if (!matched_param) range.has_other_mem_load = true;
+                } else if (decodeStoreAccess(inst)) |store_acc| {
+                    if (store_acc.mem_idx == 0) {
+                        if (findParamValExprStart(module, slice, i)) |val_start| {
+                            var val_escapes = false;
+                            for (val_start..i) |vk| {
+                                if (slice[vk] == .local_get and slice[vk].local_get == param_idx and !accounted[vk]) {
+                                    val_escapes = true;
+                                    break;
+                                }
+                            }
+                            if (!val_escapes) {
+                                if (matchBasePtrExprEnd(slice, val_start, param_idx, is_64)) |m| {
+                                    range.addWrite(m.offset +| store_acc.offset, store_acc.size);
+                                    accounted[m.start_idx] = true;
+                                }
+                            }
+                        }
+                    }
+                } else if (inst == .raw and std.mem.eql(u8, inst.raw, &.{ 0xfc, 0x0a, 0x00, 0x00 })) {
+                    // memory.copy 0 0: dst, src, len
+                    var matched_src = false;
+                    if (i >= 3) {
+                        if (matchPtrConst(slice[i - 1], is_64)) |len_c| {
+                            if (len_c > 0) {
+                                const copy_len: u64 = @intCast(len_c);
+                                if (findPrevSingleValueExprStart(slice, i - 1)) |src_start| {
+                                    if (findPrevSingleValueExprStart(slice, src_start)) |dst_start| {
+                                        if (matchBasePtrExprExact(slice[dst_start..src_start], param_idx, is_64)) |dst_off| {
+                                            range.addWrite(dst_off, copy_len);
+                                            accounted[dst_start] = true;
+                                        }
+                                        if (matchBasePtrExprExact(slice[src_start .. i - 1], param_idx, is_64)) |src_off| {
+                                            range.addRead(src_off, copy_len);
+                                            accounted[src_start] = true;
+                                            matched_src = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if (!matched_src) range.has_other_mem_load = true;
+                } else if (inst == .raw and inst.raw.len > 0) {
+                    switch (inst.raw[0]) {
+                        0x11, 0xfc, 0xfe => range.has_other_mem_load = true,
+                        0xfd => {
+                            var p: usize = 1;
+                            const sub = readU32(inst.raw, &p) catch {
+                                range.has_other_mem_load = true;
+                                continue;
+                            };
+                            if (sub <= 0x0a or (sub >= 0x54 and sub <= 0x57) or sub == 0x5c or sub == 0x5d) {
+                                range.has_other_mem_load = true;
+                            }
+                        },
+                        else => {},
+                    }
+                }
+            },
+        }
+    }
+
+    for (slice, 0..) |inst, i| {
+        if (inst == .local_get and inst.local_get == param_idx and !accounted[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn analyzeCalleeParamRange(
+    gpa: std.mem.Allocator,
+    module: *const Mod.Module,
+    fidx: u32,
+    param_idx: u32,
+    depth: u32,
+    is_64: bool,
+    visiting: *[4]u64,
+    visiting_len: usize,
+    cache: *ParamRangeCache,
+) Error!?ParamAccessRange {
+    if (depth > 3 or fidx >= module.funcs.items.len) return null;
+    const func = &module.funcs.items[fidx];
+    if (func.is_import or func.code_bytes.len == 0) return null;
+
+    const key: u64 = (@as(u64, fidx) << 32) | param_idx;
+    if (cache.get(key)) |cached| return cached;
+    for (visiting[0..visiting_len]) |v| {
+        if (v == key) return null;
+    }
+    if (visiting_len >= visiting.len) return null;
+    visiting[visiting_len] = key;
+
+    var scratch_state = std.heap.ArenaAllocator.init(gpa);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
+    var pos: usize = 0;
+    var body: InstrList = .empty;
+    const end_kind = parseInstrBlock(scratch, func.code_bytes, &pos, false, &body) catch return null;
+    if (end_kind != .end or pos != func.code_bytes.len) return null;
+
+    var range: ParamAccessRange = .{};
+    const ok = try scanParamAccessInSlice(
+        gpa,
+        scratch,
+        module,
+        body.items,
+        param_idx,
+        depth,
+        is_64,
+        visiting,
+        visiting_len + 1,
+        cache,
+        &range,
+    );
+    const result: ?ParamAccessRange = if (ok) range else null;
+    cache.put(gpa, key, result) catch return error.OutOfMemory;
+    return result;
+}
+
+const FpWordBits = [4]u64;
+const max_fp_liveness_bytes: u64 = 1024; // 256 x 4-byte words
+
+fn fpBitsZero() FpWordBits {
+    return .{ 0, 0, 0, 0 };
+}
+
+fn fpBitsAll() FpWordBits {
+    return .{ std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64), std.math.maxInt(u64) };
+}
+
+fn fpBitsOr(a: FpWordBits, b: FpWordBits) FpWordBits {
+    return .{ a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3] };
+}
+
+fn fpBitsEql(a: FpWordBits, b: FpWordBits) bool {
+    return a[0] == b[0] and a[1] == b[1] and a[2] == b[2] and a[3] == b[3];
+}
+
+fn fpMarkRead(live: *FpWordBits, off: u64, len: u64) void {
+    if (len == 0) return;
+    if (off >= max_fp_liveness_bytes or len > max_fp_liveness_bytes - off) {
+        live.* = fpBitsAll();
+        return;
+    }
+    const end = off + len;
+    const w_start: usize = @intCast(off / 4);
+    const w_end: usize = @intCast((end + 3) / 4);
+    for (w_start..w_end) |w| {
+        live[w / 64] |= (@as(u64, 1) << @intCast(w % 64));
+    }
+}
+
+fn fpMarkWrite(live: *FpWordBits, off: u64, len: u64) void {
+    if (len < 4 or off >= max_fp_liveness_bytes) return;
+    const capped_end = if (len > max_fp_liveness_bytes - off) max_fp_liveness_bytes else off + len;
+    const w_start: usize = @intCast((off + 3) / 4);
+    const w_end: usize = @intCast(capped_end / 4);
+    if (w_start >= w_end) return;
+    for (w_start..w_end) |w| {
+        live[w / 64] &= ~(@as(u64, 1) << @intCast(w % 64));
+    }
+}
+
+fn fpIsRangeDead(live: FpWordBits, off: u64, len: u64) bool {
+    if (len == 0) return true;
+    if (off >= max_fp_liveness_bytes or len > max_fp_liveness_bytes - off) return false;
+    const end = off + len;
+    const w_start: usize = @intCast(off / 4);
+    const w_end: usize = @intCast((end + 3) / 4);
+    for (w_start..w_end) |w| {
+        if ((live[w / 64] & (@as(u64, 1) << @intCast(w % 64))) != 0) return false;
+    }
+    return true;
+}
+
+const RoCopyCallPair = struct {
+    copy_start: usize,
+    copy_end: usize,
+    dst_offset: u64,
+    src_local: u32,
+    src_offset: u64,
+    src_alias_off: ?u64 = null,
+    copy_len: u64,
+    arg_start: usize,
+    arg_end: usize,
+    call_idx: usize,
+    eliminated: bool = false,
+};
+
+fn sliceHasRoCopyCallCandidate(
+    slice: []const Instr,
+    fp: u32,
+    is_64: bool,
+    module: *const Mod.Module,
+    ro_cache: []u8,
+) bool {
+    for (slice, 0..) |inst, i| {
+        switch (inst) {
+            .block => |b| if (sliceHasRoCopyCallCandidate(b.body.items, fp, is_64, module, ro_cache)) return true,
+            .loop => |l| if (sliceHasRoCopyCallCandidate(l.body.items, fp, is_64, module, ro_cache)) return true,
+            .if_ => |if_inst| {
+                if (sliceHasRoCopyCallCandidate(if_inst.then_body.items, fp, is_64, module, ro_cache)) return true;
+                if (if_inst.has_else and sliceHasRoCopyCallCandidate(if_inst.else_body.items, fp, is_64, module, ro_cache)) return true;
+            },
+            .local_get => |x| if (x == fp) {
+                if (matchStackFrameCopyAt(slice, i, fp, is_64)) |cand| {
+                    if (slice[cand.end_idx - 1] == .raw and
+                        std.mem.eql(u8, slice[cand.end_idx - 1].raw, &.{ 0xfc, 0x0a, 0x00, 0x00 }))
+                    {
+                        const limit = @min(slice.len, cand.end_idx + 16);
+                        for (slice[cand.end_idx..limit]) |later| {
+                            if (later == .call) {
+                                if (isFuncReadOnly(module, later.call, ro_cache)) return true;
+                                break;
+                            }
+                            if (later == .block or later == .loop or later == .if_ or later.isUnconditionalTransfer()) break;
+                        }
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+const FpLivenessState = struct {
+    words: FpWordBits = .{ 0, 0, 0, 0 },
+    alias_escaped: u64 = 0,
+};
+
+fn fpStateZero() FpLivenessState {
+    return .{};
+}
+
+fn fpStateOr(a: FpLivenessState, b: FpLivenessState) FpLivenessState {
+    return .{
+        .words = fpBitsOr(a.words, b.words),
+        .alias_escaped = a.alias_escaped | b.alias_escaped,
+    };
+}
+
+fn fpStateEql(a: FpLivenessState, b: FpLivenessState) bool {
+    return fpBitsEql(a.words, b.words) and a.alias_escaped == b.alias_escaped;
+}
+
+const FpAliasBinding = struct {
+    offset: u64,
+    maybe_non_fp: bool,
+};
+
+const FpAliasTable = struct {
+    /// Maps local index -> alias bit index (0..63) if the local is ever assigned `fp + C`.
+    local_to_bit: []u8,
+    /// Currently active lexical `fp + C` binding for each alias bit (0..63).
+    active: [64]?FpAliasBinding = @splat(null),
+    num_aliases: u8 = 0,
+    overflowed: bool = false,
+
+    fn getOrAssignBit(self: *FpAliasTable, local_idx: u32) ?u6 {
+        if (local_idx >= self.local_to_bit.len) return null;
+        if (self.local_to_bit[local_idx] != 0xff) return @intCast(self.local_to_bit[local_idx]);
+        if (self.num_aliases >= 64) {
+            self.overflowed = true;
+            return null;
+        }
+        const bit = self.num_aliases;
+        self.num_aliases += 1;
+        self.local_to_bit[local_idx] = bit;
+        return @intCast(bit);
+    }
+
+    fn bitOf(self: *const FpAliasTable, local_idx: u32) ?u6 {
+        if (local_idx >= self.local_to_bit.len) return null;
+        const b = self.local_to_bit[local_idx];
+        return if (b == 0xff) null else @intCast(b);
+    }
+
+    fn activeOf(self: *const FpAliasTable, local_idx: u32) ?FpAliasBinding {
+        const bit = self.bitOf(local_idx) orelse return null;
+        return self.active[bit];
+    }
+
+    fn setActive(self: *FpAliasTable, local_idx: u32, bind: ?FpAliasBinding) void {
+        if (self.bitOf(local_idx)) |bit| {
+            self.active[bit] = bind;
+        }
+    }
+};
+
+fn matchBlockFpPtrOffsetInner(
+    slice: []const Instr,
+    depth: u32,
+    fp: u32,
+    is_64: bool,
+    found_off: *?u64,
+    saw_const: *bool,
+) bool {
+    for (slice, 0..) |inst, idx| {
+        switch (inst) {
+            .block => |b| if (!matchBlockFpPtrOffsetInner(b.body.items, depth + 1, fp, is_64, found_off, saw_const)) return false,
+            .loop => |l| if (!matchBlockFpPtrOffsetInner(l.body.items, depth + 1, fp, is_64, found_off, saw_const)) return false,
+            .if_ => |i| {
+                if (!matchBlockFpPtrOffsetInner(i.then_body.items, depth + 1, fp, is_64, found_off, saw_const)) return false;
+                if (i.has_else and !matchBlockFpPtrOffsetInner(i.else_body.items, depth + 1, fp, is_64, found_off, saw_const)) return false;
+            },
+            .br_if => |l| if (l == depth) return false,
+            .br_table => |targets| {
+                for (targets) |t| {
+                    if (t == depth) return false;
+                }
+            },
+            .br => |l| if (l == depth) {
+                if (matchBasePtrExprEnd(slice, idx, fp, is_64)) |m| {
+                    if (found_off.*) |prev| {
+                        if (prev != m.offset) return false;
+                    } else {
+                        found_off.* = m.offset;
+                    }
+                } else if (idx > 0 and matchPtrConst(slice[idx - 1], is_64) != null) {
+                    saw_const.* = true;
+                } else {
+                    return false;
+                }
+            },
+            else => {},
+        }
+    }
+    if (depth == 0 and slice.len > 0 and !slice[slice.len - 1].isUnconditionalTransfer()) {
+        if (matchBasePtrExprEnd(slice, slice.len, fp, is_64)) |m| {
+            if (found_off.*) |prev| {
+                if (prev != m.offset) return false;
+            } else {
+                found_off.* = m.offset;
+            }
+        } else if (matchPtrConst(slice[slice.len - 1], is_64) != null) {
+            saw_const.* = true;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn matchBlockFpPtrOffset(b: BlockInstr, fp: u32, is_64: bool) ?FpAliasBinding {
+    const ptr_bt: u8 = if (is_64) 0x7e else 0x7f;
+    if (b.block_type.len != 1 or b.block_type.bytes[0] != ptr_bt) return null;
+    var found_off: ?u64 = null;
+    var saw_const = false;
+    if (!matchBlockFpPtrOffsetInner(b.body.items, 0, fp, is_64, &found_off, &saw_const)) return null;
+    const off = found_off orelse return null;
+    return .{ .offset = off, .maybe_non_fp = saw_const };
+}
+
+fn isActiveAliasPtrExprEnd(slice: []const Instr, end_idx: usize, aliases: *const FpAliasTable, active_mask: u64, is_64: bool) bool {
+    if (end_idx >= 1 and slice[end_idx - 1] == .local_get) {
+        if (aliases.bitOf(slice[end_idx - 1].local_get)) |bit| {
+            if ((active_mask & (@as(u64, 1) << bit)) != 0) return true;
+        }
+    }
+    const add_op = ptrAddOp(is_64);
+    if (end_idx >= 3 and
+        slice[end_idx - 1] == .numeric_op and slice[end_idx - 1].numeric_op == add_op and
+        slice[end_idx - 3] == .local_get)
+    {
+        if (aliases.bitOf(slice[end_idx - 3].local_get)) |bit| {
+            if ((active_mask & (@as(u64, 1) << bit)) != 0) {
+                if (matchPtrConst(slice[end_idx - 2], is_64)) |off_c| {
+                    if (off_c >= 0) return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+fn invalidateAliasMaskWrittenInSlice(slice: []const Instr, aliases: *const FpAliasTable, active_mask: *u64) void {
+    for (slice) |inst| {
+        switch (inst) {
+            .local_set => |x| if (aliases.bitOf(x)) |bit| {
+                active_mask.* &= ~(@as(u64, 1) << bit);
+            },
+            .local_tee => |x| if (aliases.bitOf(x)) |bit| {
+                active_mask.* &= ~(@as(u64, 1) << bit);
+            },
+            .block => |b| invalidateAliasMaskWrittenInSlice(b.body.items, aliases, active_mask),
+            .loop => |l| invalidateAliasMaskWrittenInSlice(l.body.items, aliases, active_mask),
+            .if_ => |if_inst| {
+                invalidateAliasMaskWrittenInSlice(if_inst.then_body.items, aliases, active_mask);
+                if (if_inst.has_else) invalidateAliasMaskWrittenInSlice(if_inst.else_body.items, aliases, active_mask);
+            },
+            else => {},
+        }
+    }
+}
+
+fn collectFpAliasCandidates(slice: []const Instr, fp: u32, is_64: bool, aliases: *FpAliasTable, active_mask_in: u64) void {
+    var active_mask = active_mask_in;
+    var skip_next = false;
+    for (slice, 0..) |inst, i| {
+        if (aliases.overflowed) return;
+        if (skip_next) {
+            skip_next = false;
+            continue;
+        }
+        switch (inst) {
+            .block => |b| {
+                collectFpAliasCandidates(b.body.items, fp, is_64, aliases, active_mask);
+                if (aliases.overflowed) return;
+                invalidateAliasMaskWrittenInSlice(b.body.items, aliases, &active_mask);
+                if (i + 1 < slice.len) {
+                    const next_local: ?u32 = switch (slice[i + 1]) {
+                        .local_set => |x| x,
+                        .local_tee => |x| x,
+                        else => null,
+                    };
+                    if (next_local) |x| {
+                        if (x != fp and matchBlockFpPtrOffset(b, fp, is_64) != null) {
+                            if (aliases.getOrAssignBit(x)) |bit| {
+                                active_mask |= (@as(u64, 1) << bit);
+                            }
+                            skip_next = true;
+                        }
+                    }
+                }
+            },
+            .loop => |l| {
+                invalidateAliasMaskWrittenInSlice(l.body.items, aliases, &active_mask);
+                collectFpAliasCandidates(l.body.items, fp, is_64, aliases, active_mask);
+            },
+            .if_ => |if_inst| {
+                collectFpAliasCandidates(if_inst.then_body.items, fp, is_64, aliases, active_mask);
+                if (aliases.overflowed) return;
+                if (if_inst.has_else) {
+                    collectFpAliasCandidates(if_inst.else_body.items, fp, is_64, aliases, active_mask);
+                    if (aliases.overflowed) return;
+                }
+                invalidateAliasMaskWrittenInSlice(if_inst.then_body.items, aliases, &active_mask);
+                if (if_inst.has_else) invalidateAliasMaskWrittenInSlice(if_inst.else_body.items, aliases, &active_mask);
+            },
+            .local_set => |x| {
+                if (x != fp) {
+                    if (matchBasePtrExprEnd(slice, i, fp, is_64) != null or isActiveAliasPtrExprEnd(slice, i, aliases, active_mask, is_64)) {
+                        if (aliases.getOrAssignBit(x)) |bit| {
+                            active_mask |= (@as(u64, 1) << bit);
+                        }
+                    } else if (aliases.bitOf(x)) |bit| {
+                        active_mask &= ~(@as(u64, 1) << bit);
+                    }
+                }
+            },
+            .local_tee => |x| {
+                if (x != fp) {
+                    if (matchBasePtrExprEnd(slice, i, fp, is_64) != null or isActiveAliasPtrExprEnd(slice, i, aliases, active_mask, is_64)) {
+                        if (aliases.getOrAssignBit(x)) |bit| {
+                            active_mask |= (@as(u64, 1) << bit);
+                        }
+                    } else if (aliases.bitOf(x)) |bit| {
+                        active_mask &= ~(@as(u64, 1) << bit);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn matchFpOrAliasPtrExprEnd(
+    slice: []const Instr,
+    end_idx: usize,
+    fp: u32,
+    aliases: *const FpAliasTable,
+    is_64: bool,
+) ?struct { start_idx: usize, offset: u64, maybe_non_fp: bool } {
+    if (matchBasePtrExprEnd(slice, end_idx, fp, is_64)) |m| {
+        return .{ .start_idx = m.start_idx, .offset = m.offset, .maybe_non_fp = false };
+    }
+    if (end_idx == 0) return null;
+    if (slice[end_idx - 1] == .local_get) {
+        if (aliases.activeOf(slice[end_idx - 1].local_get)) |bind| {
+            return .{ .start_idx = end_idx - 1, .offset = bind.offset, .maybe_non_fp = bind.maybe_non_fp };
+        }
+    }
+    const add_op = ptrAddOp(is_64);
+    if (end_idx >= 3 and
+        slice[end_idx - 1] == .numeric_op and slice[end_idx - 1].numeric_op == add_op and
+        slice[end_idx - 3] == .local_get)
+    {
+        if (aliases.activeOf(slice[end_idx - 3].local_get)) |bind| {
+            if (matchPtrConst(slice[end_idx - 2], is_64)) |off_c| {
+                if (off_c >= 0) {
+                    return .{
+                        .start_idx = end_idx - 3,
+                        .offset = bind.offset +| @as(u64, @intCast(off_c)),
+                        .maybe_non_fp = bind.maybe_non_fp,
+                    };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+fn matchFpOrAliasPtrExprExact(
+    slice: []const Instr,
+    fp: u32,
+    aliases: *const FpAliasTable,
+    is_64: bool,
+) ?struct { offset: u64, maybe_non_fp: bool } {
+    const m = matchFpOrAliasPtrExprEnd(slice, slice.len, fp, aliases, is_64) orelse return null;
+    if (m.start_idx != 0) return null;
+    return .{ .offset = m.offset, .maybe_non_fp = m.maybe_non_fp };
+}
+
+fn sliceReferencesFpOrAlias(slice: []const Instr, fp: u32, aliases: *const FpAliasTable) bool {
+    for (slice) |inst| {
+        switch (inst) {
+            .local_get => |l| if (l == fp or aliases.bitOf(l) != null) return true,
+            .local_set => |l| if (l == fp or aliases.bitOf(l) != null) return true,
+            .local_tee => |l| if (l == fp or aliases.bitOf(l) != null) return true,
+            .block => |b| if (sliceReferencesFpOrAlias(b.body.items, fp, aliases)) return true,
+            .loop => |l| if (sliceReferencesFpOrAlias(l.body.items, fp, aliases)) return true,
+            .if_ => |if_inst| {
+                if (sliceReferencesFpOrAlias(if_inst.then_body.items, fp, aliases)) return true;
+                if (if_inst.has_else and sliceReferencesFpOrAlias(if_inst.else_body.items, fp, aliases)) return true;
+            },
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn invalidateAliasesWrittenInSlice(slice: []const Instr, aliases: *FpAliasTable) void {
+    for (slice) |inst| {
+        switch (inst) {
+            .local_set => |x| aliases.setActive(x, null),
+            .local_tee => |x| aliases.setActive(x, null),
+            .block => |b| invalidateAliasesWrittenInSlice(b.body.items, aliases),
+            .loop => |l| invalidateAliasesWrittenInSlice(l.body.items, aliases),
+            .if_ => |i| {
+                invalidateAliasesWrittenInSlice(i.then_body.items, aliases);
+                if (i.has_else) invalidateAliasesWrittenInSlice(i.else_body.items, aliases);
+            },
+            else => {},
+        }
+    }
+}
+
+const FpInstEffect = struct {
+    kind: enum { none, rw, escape, ro_pair_call, ro_pair_copy, alias_def, alias_kill, alias_escape } = .none,
+    read_off: u64 = 0,
+    read_len: u64 = 0,
+    write_off: u64 = 0,
+    write_len: u64 = 0,
+    pair_idx: usize = 0,
+    alias_bit: u6 = 0,
+    /// When `items[i]` is `local.tee $a` directly consuming a value-block/fp+C alias,
+    /// `next_alias_use_rw` isn't needed because `accounted` handles the direct use.
+    block_is_fp_alias_source: bool = false,
+};
+
+fn isGlobalGetZero(inst: Instr) bool {
+    if (inst != .raw) return false;
+    const r = inst.raw;
+    if (r.len < 2 or r[0] != 0x23) return false;
+    for (r[1..]) |b| {
+        if ((b & 0x7f) != 0) return false;
+        if ((b & 0x80) == 0) return true;
+    }
+    return false;
+}
+
+fn runFpLivenessAndElideRoCopies(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    module: *const Mod.Module,
+    list: *InstrList,
+    fp: u32,
+    frame_size: u64,
+    is_64: bool,
+    ro_cache: []u8,
+    param_range_cache: *ParamRangeCache,
+    aliases: *FpAliasTable,
+    branch_targets: *std.ArrayListUnmanaged(FpLivenessState),
+    state: *FpLivenessState,
+    apply: bool,
+    fp_exit_depth: ?u32,
+    fp_escaped: *bool,
+) Error!bool {
+    const items = list.items;
+    if (items.len == 0) return false;
+
+    // Snapshot parent lexical alias bindings so child mutations don't leak back out.
+    const saved_aliases = aliases.active;
+    defer aliases.active = saved_aliases;
+
+    const effects = gpa.alloc(FpInstEffect, items.len) catch return error.OutOfMemory;
+    defer gpa.free(effects);
+    @memset(effects, .{});
+
+    const accounted = gpa.alloc(bool, items.len) catch return error.OutOfMemory;
+    defer gpa.free(accounted);
+    @memset(accounted, false);
+
+    // For `block (result ptr) { ... fp + C ... }; local.set/tee $a`, account for the `fp + C`
+    // exit value(s) of this block directly.
+    if (fp_exit_depth) |ed| {
+        for (items, 0..) |inst, idx| {
+            if (inst == .br and inst.br == ed) {
+                if (matchBasePtrExprEnd(items, idx, fp, is_64)) |m| {
+                    accounted[m.start_idx] = true;
+                }
+            }
+        }
+        if (ed == 0 and !items[items.len - 1].isUnconditionalTransfer()) {
+            if (matchBasePtrExprEnd(items, items.len, fp, is_64)) |m| {
+                accounted[m.start_idx] = true;
+            }
+        }
+    }
+
+    var pairs: std.ArrayListUnmanaged(RoCopyCallPair) = .empty;
+    defer pairs.deinit(gpa);
+
+    // Pre-scan flat `items` forward to match RO copy-call pairs, `fp + C` aliases, and bounded `fp` uses.
+    var i: usize = 0;
+    while (i < items.len) : (i += 1) {
+        const inst = items[i];
+        // Any `global.get 0` inside the frame body aliases `fp` directly via `__stack_pointer`.
+        if (isGlobalGetZero(inst)) {
+            fp_escaped.* = true;
+            return false;
+        }
+        // 0. Check for `fp + C` alias definitions and kills.
+        switch (inst) {
+            .block => |b| {
+                if (i + 1 < items.len) {
+                    const next_local: ?u32 = switch (items[i + 1]) {
+                        .local_set => |x| x,
+                        .local_tee => |x| x,
+                        else => null,
+                    };
+                    if (next_local) |x| {
+                        if (x != fp) {
+                            if (aliases.bitOf(x)) |bit| {
+                                if (matchBlockFpPtrOffset(b, fp, is_64)) |bind| {
+                                    effects[i].block_is_fp_alias_source = true;
+                                    // Record alias def on `i + 1` once we step to it, and activate `aliases.active[bit]` after child scan.
+                                    invalidateAliasesWrittenInSlice(b.body.items, aliases);
+                                    aliases.active[bit] = bind;
+                                    effects[i + 1] = .{ .kind = .alias_def, .alias_bit = bit };
+                                    accounted[i + 1] = true;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                invalidateAliasesWrittenInSlice(b.body.items, aliases);
+                continue;
+            },
+            .loop => |l| {
+                invalidateAliasesWrittenInSlice(l.body.items, aliases);
+                continue;
+            },
+            .if_ => |if_inst| {
+                invalidateAliasesWrittenInSlice(if_inst.then_body.items, aliases);
+                if (if_inst.has_else) invalidateAliasesWrittenInSlice(if_inst.else_body.items, aliases);
+                continue;
+            },
+            .local_set => |x| {
+                if (accounted[i]) continue; // Already matched as block-alias def above.
+                if (x != fp) {
+                    if (aliases.bitOf(x)) |bit| {
+                        if (matchFpOrAliasPtrExprEnd(items, i, fp, aliases, is_64)) |m| {
+                            if (!accounted[m.start_idx]) {
+                                accounted[m.start_idx] = true;
+                                aliases.active[bit] = .{ .offset = m.offset, .maybe_non_fp = m.maybe_non_fp };
+                                effects[i] = .{ .kind = .alias_def, .alias_bit = bit };
+                                continue;
+                            }
+                        }
+                        aliases.active[bit] = null;
+                        effects[i] = .{ .kind = .alias_kill, .alias_bit = bit };
+                        continue;
+                    } else if (matchFpOrAliasPtrExprEnd(items, i, fp, aliases, is_64) != null) {
+                        // Fail closed if an untracked local is assigned an fp/alias pointer.
+                        fp_escaped.* = true;
+                        return false;
+                    }
+                }
+                continue;
+            },
+            .local_tee => |x| {
+                if (accounted[i]) continue;
+                if (x != fp) {
+                    if (aliases.bitOf(x)) |bit| {
+                        if (matchFpOrAliasPtrExprEnd(items, i, fp, aliases, is_64)) |m| {
+                            if (!accounted[m.start_idx]) {
+                                accounted[m.start_idx] = true;
+                                aliases.active[bit] = .{ .offset = m.offset, .maybe_non_fp = m.maybe_non_fp };
+                                effects[i] = .{ .kind = .alias_def, .alias_bit = bit };
+                                continue;
+                            }
+                        }
+                        aliases.active[bit] = null;
+                        effects[i] = .{ .kind = .alias_kill, .alias_bit = bit };
+                        continue;
+                    } else if (matchFpOrAliasPtrExprEnd(items, i, fp, aliases, is_64) != null) {
+                        fp_escaped.* = true;
+                        return false;
+                    }
+                }
+                continue;
+            },
+            else => {},
+        }
+
+        // 1. Try matching `memory.copy(fp + off, src [+ src_off], len); <pure args>; call $ro_callee(..., fp + off, ...)`
+        if (inst == .local_get and inst.local_get == fp and !accounted[i]) {
+            if (matchStackFrameCopyAt(items, i, fp, is_64)) |cand| {
+                if (items[cand.end_idx - 1] == .raw and
+                    std.mem.eql(u8, items[cand.end_idx - 1].raw, &.{ 0xfc, 0x0a, 0x00, 0x00 }) and
+                    cand.dst_offset <= frame_size and cand.copy_len <= frame_size - cand.dst_offset and
+                    cand.dst_offset <= max_fp_liveness_bytes and cand.copy_len <= max_fp_liveness_bytes - cand.dst_offset)
+                {
+                    var call_pos: ?usize = null;
+                    const limit = @min(items.len, cand.end_idx + 16);
+                    var scan = cand.end_idx;
+                    while (scan < limit) : (scan += 1) {
+                        const s_inst = items[scan];
+                        if (s_inst == .call) {
+                            if (isFuncReadOnly(module, s_inst.call, ro_cache)) {
+                                call_pos = scan;
+                            }
+                            break;
+                        }
+                        if (decodeLoadAccess(s_inst) != null or decodeStoreAccess(s_inst) != null) break;
+                        switch (s_inst) {
+                            .block, .loop, .if_, .br, .br_if, .br_table, .return_, .unreachable_, .return_call, .return_call_indirect => break,
+                            .local_set, .local_tee => break,
+                            .raw => |r| if (r.len == 0 or (r[0] != 0x43 and r[0] != 0x44 and r[0] != 0xd0)) break,
+                            else => {},
+                        }
+                    }
+
+                    if (call_pos) |cidx| blk_pair: {
+                        const callee_fidx = items[cidx].call;
+                        const sig = getFuncSignature(module, &module.funcs.items[callee_fidx]) orelse break :blk_pair;
+                        var arg_end = cidx;
+                        var matched_arg_start: ?usize = null;
+                        var matched_arg_end: usize = 0;
+                        var matched_param: u32 = 0;
+                        var extra_fp_ref = false;
+                        var k = sig.params.len;
+                        while (k > 0) {
+                            k -= 1;
+                            const arg_start = findPrevSingleValueExprStart(items, arg_end) orelse break :blk_pair;
+                            if (arg_start < cand.end_idx) break :blk_pair;
+                            const arg_slice = items[arg_start..arg_end];
+                            if (matchBasePtrExprExact(arg_slice, fp, is_64)) |off| {
+                                if (off == cand.dst_offset and matched_arg_start == null) {
+                                    matched_arg_start = arg_start;
+                                    matched_arg_end = arg_end;
+                                    matched_param = @intCast(k);
+                                } else {
+                                    extra_fp_ref = true;
+                                }
+                            } else if (sliceReferencesFpOrAlias(arg_slice, fp, aliases)) {
+                                extra_fp_ref = true;
+                            }
+                            arg_end = arg_start;
+                        }
+                        if (extra_fp_ref or matched_arg_start == null) break :blk_pair;
+                        if (sliceReferencesFpOrAlias(items[cand.end_idx..arg_end], fp, aliases)) break :blk_pair;
+
+                        // Confirm callee only reads within `cand.copy_len` on `matched_param`,
+                        // performs no pointer-identity comparison, and has no non-param memory loads.
+                        // As with `eliminateLeafStackCopy` and `forwardDeadStackCopyLoads`, this follows
+                        // Zig's by-value stack-copy ABI contract where `src` is a valid aligned memory
+                        // slice of at least `cand.copy_len` bytes.
+                        var visiting: [4]u64 = undefined;
+                        const pr = (try analyzeCalleeParamRange(
+                            gpa,
+                            module,
+                            callee_fidx,
+                            matched_param,
+                            0,
+                            is_64,
+                            &visiting,
+                            0,
+                            param_range_cache,
+                        )) orelse break :blk_pair;
+                        if (!pr.has_read or pr.has_write or pr.has_ptr_cmp or pr.has_other_mem_load or pr.read_max_end > cand.copy_len) break :blk_pair;
+
+                        const src_alias_off: ?u64 = if (cand.src_local != fp)
+                            (if (aliases.activeOf(cand.src_local)) |bind| bind.offset else null)
+                        else
+                            null;
+                        const pair_idx = pairs.items.len;
+                        pairs.append(gpa, .{
+                            .copy_start = cand.start_idx,
+                            .copy_end = cand.end_idx,
+                            .dst_offset = cand.dst_offset,
+                            .src_local = cand.src_local,
+                            .src_offset = cand.src_offset,
+                            .src_alias_off = src_alias_off,
+                            .copy_len = cand.copy_len,
+                            .arg_start = matched_arg_start.?,
+                            .arg_end = matched_arg_end,
+                            .call_idx = cidx,
+                        }) catch return error.OutOfMemory;
+
+                        for (cand.start_idx..cand.end_idx) |idx_a| {
+                            if (items[idx_a] == .local_get and (items[idx_a].local_get == fp or aliases.bitOf(items[idx_a].local_get) != null)) {
+                                accounted[idx_a] = true;
+                            }
+                        }
+                        accounted[matched_arg_start.?] = true;
+                        effects[cand.end_idx - 1] = .{ .kind = .ro_pair_copy, .pair_idx = pair_idx };
+                        effects[cidx] = .{ .kind = .ro_pair_call, .pair_idx = pair_idx };
+                        i = cidx;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // 2. General bounded `fp` / `fp`-alias uses (loads, stores, memory.copy, memory.fill, direct calls).
+        if (decodeLoadAccess(inst)) |load_acc| {
+            if (load_acc.mem_idx == 0) {
+                if (matchFpOrAliasPtrExprEnd(items, i, fp, aliases, is_64)) |m| {
+                    if (!accounted[m.start_idx]) {
+                        accounted[m.start_idx] = true;
+                        effects[i] = .{ .kind = .rw, .read_off = m.offset +| load_acc.offset, .read_len = load_acc.size };
+                    }
+                } else if (i >= 1 and items[i - 1] == .local_tee) {
+                    // `block (result ptr) { ... fp+C }; local.tee $a; <load offset=O>`
+                    if (aliases.activeOf(items[i - 1].local_tee)) |bind| {
+                        effects[i] = .{ .kind = .rw, .read_off = bind.offset +| load_acc.offset, .read_len = load_acc.size };
+                    }
+                }
+            }
+        } else if (decodeStoreAccess(inst)) |store_acc| {
+            if (store_acc.mem_idx == 0) {
+                if (findPrevSingleValueExprStart(items, i)) |val_start| {
+                    // Allow already-accounted `fp` reads inside `<val>` (e.g. `local.get fp; local.get fp; i64.load; i64.store`),
+                    // rejecting only unaccounted `fp` references that would store the pointer itself.
+                    var val_escapes_fp = false;
+                    for (val_start..i) |vk| {
+                        if (items[vk] == .local_get and (items[vk].local_get == fp or aliases.activeOf(items[vk].local_get) != null) and !accounted[vk]) {
+                            val_escapes_fp = true;
+                            break;
+                        }
+                    }
+                    if (!val_escapes_fp) {
+                        if (matchFpOrAliasPtrExprEnd(items, val_start, fp, aliases, is_64)) |m| {
+                            if (!accounted[m.start_idx]) {
+                                accounted[m.start_idx] = true;
+                                if (!m.maybe_non_fp) {
+                                    effects[i] = .{ .kind = .rw, .write_off = m.offset +| store_acc.offset, .write_len = store_acc.size };
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (inst == .raw and std.mem.eql(u8, inst.raw, &.{ 0xfc, 0x0a, 0x00, 0x00 })) {
+            if (effects[i].kind == .none and i >= 3) {
+                if (matchPtrConst(items[i - 1], is_64)) |len_c| {
+                    if (len_c > 0) {
+                        const copy_len: u64 = @intCast(len_c);
+                        if (findPrevSingleValueExprStart(items, i - 1)) |src_start| {
+                            if (findPrevSingleValueExprStart(items, src_start)) |dst_start| {
+                                var eff: FpInstEffect = .{ .kind = .rw };
+                                var any = false;
+                                if (matchFpOrAliasPtrExprExact(items[dst_start..src_start], fp, aliases, is_64)) |m| {
+                                    if (!accounted[dst_start]) {
+                                        accounted[dst_start] = true;
+                                        if (!m.maybe_non_fp) {
+                                            eff.write_off = m.offset;
+                                            eff.write_len = copy_len;
+                                            any = true;
+                                        }
+                                    }
+                                }
+                                if (matchFpOrAliasPtrExprExact(items[src_start .. i - 1], fp, aliases, is_64)) |m| {
+                                    if (!accounted[src_start]) {
+                                        accounted[src_start] = true;
+                                        eff.read_off = m.offset;
+                                        eff.read_len = copy_len;
+                                        any = true;
+                                    }
+                                }
+                                if (any) effects[i] = eff;
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (inst == .raw and std.mem.eql(u8, inst.raw, &.{ 0xfc, 0x0b, 0x00 })) {
+            if (i >= 3) {
+                if (matchPtrConst(items[i - 1], is_64)) |len_c| {
+                    if (len_c > 0) {
+                        if (findPrevSingleValueExprStart(items, i - 1)) |val_start| {
+                            if (findPrevSingleValueExprStart(items, val_start)) |dst_start| {
+                                if (matchFpOrAliasPtrExprExact(items[dst_start..val_start], fp, aliases, is_64)) |m| {
+                                    if (!accounted[dst_start]) {
+                                        accounted[dst_start] = true;
+                                        if (!m.maybe_non_fp) {
+                                            effects[i] = .{ .kind = .rw, .write_off = m.offset, .write_len = @intCast(len_c) };
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (inst == .call) {
+            if (effects[i].kind == .none and inst.call < module.funcs.items.len) {
+                if (getFuncSignature(module, &module.funcs.items[inst.call])) |sig| {
+                    var arg_end = i;
+                    var k = sig.params.len;
+                    var comb: ParamAccessRange = .{};
+                    var any_fp_arg = false;
+                    var escaped = false;
+                    while (k > 0) {
+                        k -= 1;
+                        const arg_start = findPrevSingleValueExprStart(items, arg_end) orelse break;
+                        const arg_slice = items[arg_start..arg_end];
+                        if (matchFpOrAliasPtrExprExact(arg_slice, fp, aliases, is_64)) |m| {
+                            if (!accounted[arg_start]) {
+                                any_fp_arg = true;
+                                var visiting: [4]u64 = undefined;
+                                if (try analyzeCalleeParamRange(
+                                    gpa,
+                                    module,
+                                    inst.call,
+                                    @intCast(k),
+                                    0,
+                                    is_64,
+                                    &visiting,
+                                    0,
+                                    param_range_cache,
+                                )) |pr| {
+                                    var adj = pr;
+                                    if (m.maybe_non_fp) adj.has_write = false;
+                                    comb.mergeShifted(adj, m.offset);
+                                    accounted[arg_start] = true;
+                                } else {
+                                    escaped = true;
+                                    accounted[arg_start] = true;
+                                }
+                            }
+                        }
+                        arg_end = arg_start;
+                    }
+                    if (escaped) {
+                        effects[i] = .{ .kind = .escape };
+                    } else if (any_fp_arg) {
+                        // Callee summaries are may-write (e.g. conditional stores), never must-write,
+                        // so only record may-reads and never kill liveness from a callee summary.
+                        effects[i] = .{
+                            .kind = .rw,
+                            .read_off = if (comb.has_read) comb.read_min else 0,
+                            .read_len = if (comb.has_read) comb.read_max_end -| comb.read_min else 0,
+                            .write_off = 0,
+                            .write_len = 0,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    // Any unaccounted `local.get fp` escapes immediately; any unaccounted `local.get $alias`
+    // marks that alias bit in `alias_escaped` so its `alias_def` conservatively escapes if reachable!
+    for (items, 0..) |inst, idx| {
+        if (inst == .local_get and !accounted[idx]) {
+            if (inst.local_get == fp) {
+                effects[idx] = .{ .kind = .escape };
+            } else if (aliases.bitOf(inst.local_get)) |bit| {
+                effects[idx] = .{ .kind = .alias_escape, .alias_bit = bit };
+            }
+        }
+        // Guard `local.tee $alias` whose pushed stack value wasn't immediately consumed by a
+        // bounded load above: mark `fp_escaped` without clobbering `alias_def`.
+        if (inst == .local_tee and effects[idx].kind == .alias_def) {
+            const consumed_by_load = idx + 1 < items.len and effects[idx + 1].kind == .rw and decodeLoadAccess(items[idx + 1]) != null;
+            if (!consumed_by_load) {
+                fp_escaped.* = true;
+            }
+        }
+    }
+
+    // Record compact `[64]?FpAliasBinding` snapshots before each child block so the backward
+    // walk restores the exact lexical aliases valid at each child's entry.
+    const ChildAliasSnap = struct {
+        idx: usize,
+        snap: [64]?FpAliasBinding,
+    };
+    var child_snaps: std.ArrayListUnmanaged(ChildAliasSnap) = .empty;
+    defer child_snaps.deinit(gpa);
+    if (aliases.num_aliases > 0) {
+        aliases.active = saved_aliases;
+        for (items, 0..) |inst, idx| {
+            switch (inst) {
+                .block => |b| {
+                    var any_active = false;
+                    for (aliases.active[0..aliases.num_aliases]) |a| {
+                        if (a != null) {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                    if (any_active) {
+                        child_snaps.append(gpa, .{ .idx = idx, .snap = aliases.active }) catch return error.OutOfMemory;
+                    }
+                    invalidateAliasesWrittenInSlice(b.body.items, aliases);
+                    if (effects[idx].block_is_fp_alias_source and idx + 1 < items.len) {
+                        const x: u32 = switch (items[idx + 1]) {
+                            .local_set => |lx| lx,
+                            .local_tee => |lx| lx,
+                            else => fp,
+                        };
+                        aliases.setActive(x, matchBlockFpPtrOffset(b, fp, is_64));
+                    }
+                },
+                .loop => |l| {
+                    // Invalidate aliases modified inside the loop before entering the loop.
+                    invalidateAliasesWrittenInSlice(l.body.items, aliases);
+                    var any_active = false;
+                    for (aliases.active[0..aliases.num_aliases]) |a| {
+                        if (a != null) {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                    if (any_active) {
+                        child_snaps.append(gpa, .{ .idx = idx, .snap = aliases.active }) catch return error.OutOfMemory;
+                    }
+                },
+                .if_ => |if_inst| {
+                    var any_active = false;
+                    for (aliases.active[0..aliases.num_aliases]) |a| {
+                        if (a != null) {
+                            any_active = true;
+                            break;
+                        }
+                    }
+                    if (any_active) {
+                        child_snaps.append(gpa, .{ .idx = idx, .snap = aliases.active }) catch return error.OutOfMemory;
+                    }
+                    invalidateAliasesWrittenInSlice(if_inst.then_body.items, aliases);
+                    if (if_inst.has_else) invalidateAliasesWrittenInSlice(if_inst.else_body.items, aliases);
+                },
+                .local_set => |x| {
+                    if (effects[idx].kind == .alias_def and !accounted[idx]) {
+                        if (matchFpOrAliasPtrExprEnd(items, idx, fp, aliases, is_64)) |m| {
+                            aliases.setActive(x, .{ .offset = m.offset, .maybe_non_fp = m.maybe_non_fp });
+                        }
+                    } else if (!accounted[idx]) {
+                        aliases.setActive(x, null);
+                    }
+                },
+                .local_tee => |x| {
+                    if (effects[idx].kind == .alias_def and !accounted[idx]) {
+                        if (matchFpOrAliasPtrExprEnd(items, idx, fp, aliases, is_64)) |m| {
+                            aliases.setActive(x, .{ .offset = m.offset, .maybe_non_fp = m.maybe_non_fp });
+                        }
+                    } else if (!accounted[idx]) {
+                        aliases.setActive(x, null);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
+    // Structured backward liveness pass.
+    var changed = false;
+    var any_elided_here = false;
+    var snap_cursor = child_snaps.items.len;
+    var bi = items.len;
+    while (bi > 0) {
+        bi -= 1;
+        const inst = items[bi];
+        switch (inst) {
+            .return_, .return_call, .return_call_indirect, .unreachable_ => {
+                state.* = fpStateZero();
+            },
+            .br => |l| {
+                state.* = if (l < branch_targets.items.len)
+                    branch_targets.items[branch_targets.items.len - 1 - l]
+                else
+                    fpStateZero();
+            },
+            .br_if => |l| {
+                const target = if (l < branch_targets.items.len)
+                    branch_targets.items[branch_targets.items.len - 1 - l]
+                else
+                    fpStateZero();
+                state.* = fpStateOr(state.*, target);
+            },
+            .br_table => |targets| {
+                var merged = fpStateZero();
+                for (targets) |l| {
+                    const target = if (l < branch_targets.items.len)
+                        branch_targets.items[branch_targets.items.len - 1 - l]
+                    else
+                        fpStateZero();
+                    merged = fpStateOr(merged, target);
+                }
+                state.* = merged;
+            },
+            .block => {
+                while (snap_cursor > 0 and child_snaps.items[snap_cursor - 1].idx > bi) snap_cursor -= 1;
+                if (snap_cursor > 0 and child_snaps.items[snap_cursor - 1].idx == bi) {
+                    aliases.active = child_snaps.items[snap_cursor - 1].snap;
+                } else {
+                    aliases.active = @splat(null);
+                }
+                const child_exit_depth: ?u32 = if (effects[bi].block_is_fp_alias_source)
+                    0
+                else if (fp_exit_depth) |ed|
+                    ed + 1
+                else
+                    null;
+                branch_targets.append(gpa, state.*) catch return error.OutOfMemory;
+                defer _ = branch_targets.pop();
+                if (try runFpLivenessAndElideRoCopies(
+                    gpa,
+                    arena,
+                    module,
+                    &list.items[bi].block.body,
+                    fp,
+                    frame_size,
+                    is_64,
+                    ro_cache,
+                    param_range_cache,
+                    aliases,
+                    branch_targets,
+                    state,
+                    apply,
+                    child_exit_depth,
+                    fp_escaped,
+                )) changed = true;
+            },
+            .if_ => {
+                while (snap_cursor > 0 and child_snaps.items[snap_cursor - 1].idx > bi) snap_cursor -= 1;
+                const snap_val: [64]?FpAliasBinding = if (snap_cursor > 0 and child_snaps.items[snap_cursor - 1].idx == bi)
+                    child_snaps.items[snap_cursor - 1].snap
+                else
+                    @splat(null);
+                const child_exit_depth: ?u32 = if (fp_exit_depth) |ed| ed + 1 else null;
+                const after_state = state.*;
+                branch_targets.append(gpa, after_state) catch return error.OutOfMemory;
+                defer _ = branch_targets.pop();
+                var then_state = after_state;
+                aliases.active = snap_val;
+                if (try runFpLivenessAndElideRoCopies(
+                    gpa,
+                    arena,
+                    module,
+                    &list.items[bi].if_.then_body,
+                    fp,
+                    frame_size,
+                    is_64,
+                    ro_cache,
+                    param_range_cache,
+                    aliases,
+                    branch_targets,
+                    &then_state,
+                    apply,
+                    child_exit_depth,
+                    fp_escaped,
+                )) changed = true;
+                var else_state = after_state;
+                if (list.items[bi].if_.has_else) {
+                    aliases.active = snap_val;
+                    if (try runFpLivenessAndElideRoCopies(
+                        gpa,
+                        arena,
+                        module,
+                        &list.items[bi].if_.else_body,
+                        fp,
+                        frame_size,
+                        is_64,
+                        ro_cache,
+                        param_range_cache,
+                        aliases,
+                        branch_targets,
+                        &else_state,
+                        apply,
+                        child_exit_depth,
+                        fp_escaped,
+                    )) changed = true;
+                }
+                state.* = fpStateOr(then_state, else_state);
+            },
+            .loop => {
+                while (snap_cursor > 0 and child_snaps.items[snap_cursor - 1].idx > bi) snap_cursor -= 1;
+                const snap_val: [64]?FpAliasBinding = if (snap_cursor > 0 and child_snaps.items[snap_cursor - 1].idx == bi)
+                    child_snaps.items[snap_cursor - 1].snap
+                else
+                    @splat(null);
+                const child_exit_depth: ?u32 = if (fp_exit_depth) |ed| ed + 1 else null;
+                const after_state = state.*;
+                var head_state = after_state;
+                while (true) {
+                    aliases.active = snap_val;
+                    branch_targets.append(gpa, head_state) catch return error.OutOfMemory;
+                    var iter_state = after_state;
+                    _ = try runFpLivenessAndElideRoCopies(
+                        gpa,
+                        arena,
+                        module,
+                        &list.items[bi].loop.body,
+                        fp,
+                        frame_size,
+                        is_64,
+                        ro_cache,
+                        param_range_cache,
+                        aliases,
+                        branch_targets,
+                        &iter_state,
+                        false,
+                        child_exit_depth,
+                        fp_escaped,
+                    );
+                    _ = branch_targets.pop();
+                    if (fp_escaped.*) return false;
+                    const next_head = fpStateOr(head_state, iter_state);
+                    if (fpStateEql(next_head, head_state)) break;
+                    head_state = next_head;
+                }
+                if (apply) {
+                    aliases.active = snap_val;
+                    branch_targets.append(gpa, head_state) catch return error.OutOfMemory;
+                    var final_state = after_state;
+                    if (try runFpLivenessAndElideRoCopies(
+                        gpa,
+                        arena,
+                        module,
+                        &list.items[bi].loop.body,
+                        fp,
+                        frame_size,
+                        is_64,
+                        ro_cache,
+                        param_range_cache,
+                        aliases,
+                        branch_targets,
+                        &final_state,
+                        true,
+                        child_exit_depth,
+                        fp_escaped,
+                    )) changed = true;
+                    _ = branch_targets.pop();
+                    state.* = fpStateOr(head_state, final_state);
+                } else {
+                    state.* = head_state;
+                }
+            },
+            else => {
+                const eff = effects[bi];
+                switch (eff.kind) {
+                    .none => {},
+                    .escape => {
+                        state.words = fpBitsAll();
+                        fp_escaped.* = true;
+                    },
+                    .alias_escape => state.alias_escaped |= (@as(u64, 1) << eff.alias_bit),
+                    .alias_kill => state.alias_escaped &= ~(@as(u64, 1) << eff.alias_bit),
+                    .alias_def => {
+                        const bit_mask = @as(u64, 1) << eff.alias_bit;
+                        if ((state.alias_escaped & bit_mask) != 0) {
+                            state.words = fpBitsAll();
+                            fp_escaped.* = true;
+                        }
+                        state.alias_escaped &= ~bit_mask;
+                    },
+                    .rw => {
+                        if (eff.write_len > 0) fpMarkWrite(&state.words, eff.write_off, eff.write_len);
+                        if (eff.read_len > 0) fpMarkRead(&state.words, eff.read_off, eff.read_len);
+                    },
+                    .ro_pair_call => {
+                        const pair = &pairs.items[eff.pair_idx];
+                        if (fpIsRangeDead(state.words, pair.dst_offset, pair.copy_len)) {
+                            if (apply) {
+                                pair.eliminated = true;
+                                any_elided_here = true;
+                                changed = true;
+                            }
+                            if (pair.src_local == fp) {
+                                fpMarkRead(&state.words, pair.src_offset, pair.copy_len);
+                            } else if (pair.src_alias_off) |aoff| {
+                                fpMarkRead(&state.words, aoff +| pair.src_offset, pair.copy_len);
+                            } else if (aliases.bitOf(pair.src_local)) |sbit| {
+                                state.alias_escaped |= (@as(u64, 1) << sbit);
+                            }
+                        } else {
+                            fpMarkRead(&state.words, pair.dst_offset, pair.copy_len);
+                        }
+                    },
+                    .ro_pair_copy => {
+                        const pair = &pairs.items[eff.pair_idx];
+                        if (!pair.eliminated) {
+                            fpMarkWrite(&state.words, pair.dst_offset, pair.copy_len);
+                            if (pair.src_local == fp) {
+                                fpMarkRead(&state.words, pair.src_offset, pair.copy_len);
+                            } else if (pair.src_alias_off) |aoff| {
+                                fpMarkRead(&state.words, aoff +| pair.src_offset, pair.copy_len);
+                            } else if (aliases.bitOf(pair.src_local)) |sbit| {
+                                state.alias_escaped |= (@as(u64, 1) << sbit);
+                            }
+                        }
+                    },
+                }
+            },
+        }
+    }
+
+    if (any_elided_here) {
+        var out: InstrList = .empty;
+        out.ensureTotalCapacity(arena, items.len) catch return error.OutOfMemory;
+        var pair_cursor: usize = 0;
+        var idx: usize = 0;
+        while (idx < items.len) {
+            while (pair_cursor < pairs.items.len and (!pairs.items[pair_cursor].eliminated or pairs.items[pair_cursor].arg_end <= idx)) {
+                pair_cursor += 1;
+            }
+            if (pair_cursor < pairs.items.len) {
+                const p = pairs.items[pair_cursor];
+                if (idx == p.copy_start) {
+                    idx = p.copy_end;
+                    continue;
+                }
+                if (idx == p.arg_start) {
+                    out.append(arena, .{ .local_get = p.src_local }) catch return error.OutOfMemory;
+                    if (p.src_offset > 0) {
+                        out.append(arena, if (is_64) .{ .i64_const = @intCast(p.src_offset) } else .{ .i32_const = @intCast(p.src_offset) }) catch return error.OutOfMemory;
+                        out.append(arena, .{ .numeric_op = ptrAddOp(is_64) }) catch return error.OutOfMemory;
+                    }
+                    idx = p.arg_end;
+                    pair_cursor += 1;
+                    continue;
+                }
+            }
+            out.append(arena, items[idx]) catch return error.OutOfMemory;
+            idx += 1;
+        }
+        list.* = out;
+    }
+
+    return changed;
+}
+
+/// Eliminates dead `memory.copy(fp + dst, src, len)` copies feeding read-only callees
+/// whose parameter reads stay strictly within `[0, len)` without pointer-identity comparisons
+/// or non-parameter memory loads. Follows the standard Wasm shadow-stack ABI invariant
+/// shared by `scalarizeShadowStackSlots` and `forwardDeadStackCopyLoads`: once Phase 1
+/// verifies that `fp` and all its aliases never escape (and the body never reads `global 0`),
+/// unescaped frame slots `[fp, fp + frame_size)` cannot be aliased by unrelated pointers or
+/// callees via `__stack_pointer`.
+fn eliminateReadOnlyStackCopyCalls(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    module: *const Mod.Module,
+    func: *const Mod.Func,
+    root_list: *InstrList,
+    is_64: bool,
+    ro_cache: []u8,
+    param_range_cache: *ParamRangeCache,
+) Error!bool {
+    const frame = detectShadowStackFrame(root_list.items, is_64) orelse return false;
+    if (frame.frame_size == 0 or frame.frame_size > max_fp_liveness_bytes) return false;
+
+    const body_slice = root_list.items[frame.body_start..frame.body_end];
+    if (sliceWritesLocal(body_slice, frame.fp)) return false;
+    if (!sliceHasRoCopyCallCandidate(body_slice, frame.fp, is_64, module, ro_cache)) return false;
+
+    const param_count: usize = if (getFuncSignature(module, func)) |sig| sig.params.len else 0;
+    const total_locals: usize = param_count + func.local_types.items.len;
+    const local_to_bit = gpa.alloc(u8, total_locals) catch return error.OutOfMemory;
+    defer gpa.free(local_to_bit);
+    @memset(local_to_bit, 0xff);
+    var aliases: FpAliasTable = .{
+        .local_to_bit = local_to_bit,
+    };
+    while (true) {
+        const prev = aliases.num_aliases;
+        collectFpAliasCandidates(body_slice, frame.fp, is_64, &aliases, 0);
+        if (aliases.overflowed) return false;
+        if (aliases.num_aliases == prev) break;
+    }
+
+    var body_list: InstrList = .empty;
+    body_list.appendSlice(arena, body_slice) catch return error.OutOfMemory;
+
+    var branch_targets: std.ArrayListUnmanaged(FpLivenessState) = .empty;
+    defer branch_targets.deinit(gpa);
+
+    // Phase 1: dry-run liveness + escape verification so any forward-sticky `fp` escape
+    // anywhere in the frame body (direct escape, escaped alias, or `global.get 0`) fails closed.
+    var dry_state = fpStateZero();
+    var fp_escaped = false;
+    _ = try runFpLivenessAndElideRoCopies(
+        gpa,
+        arena,
+        module,
+        &body_list,
+        frame.fp,
+        frame.frame_size,
+        is_64,
+        ro_cache,
+        param_range_cache,
+        &aliases,
+        &branch_targets,
+        &dry_state,
+        false,
+        null,
+        &fp_escaped,
+    );
+    if (fp_escaped) return false;
+
+    // Phase 2: apply dead read-only stack-copy elisions.
+    branch_targets.clearRetainingCapacity();
+    aliases.active = @splat(null);
+    var state = fpStateZero();
+    const changed = try runFpLivenessAndElideRoCopies(
+        gpa,
+        arena,
+        module,
+        &body_list,
+        frame.fp,
+        frame.frame_size,
+        is_64,
+        ro_cache,
+        param_range_cache,
+        &aliases,
+        &branch_targets,
+        &state,
+        true,
+        null,
+        &fp_escaped,
+    );
+    if (!changed) return false;
+
+    var new_root: InstrList = .empty;
+    const cap = frame.body_start + body_list.items.len + (root_list.items.len - frame.body_end);
+    new_root.ensureTotalCapacity(arena, cap) catch return error.OutOfMemory;
+    new_root.appendSliceAssumeCapacity(root_list.items[0..frame.body_start]);
+    new_root.appendSliceAssumeCapacity(body_list.items);
+    new_root.appendSliceAssumeCapacity(root_list.items[frame.body_end..]);
+    root_list.* = new_root;
+    return true;
 }
 
 const SelfOffsetAncestor = struct {
@@ -5816,6 +7789,16 @@ fn simplifyLocalsBlock(
                 out.append(arena, .{ .loop = lp }) catch return error.OutOfMemory;
                 continue;
             },
+            .raw => |r| {
+                if (r.len == 1 and r[0] == 0x1a and out.items.len > 0 and out.items[out.items.len - 1] == .local_tee) {
+                    const x = out.items[out.items.len - 1].local_tee;
+                    out.items[out.items.len - 1] = .{ .local_set = x };
+                    changed = true;
+                    continue;
+                }
+                out.append(arena, inst) catch return error.OutOfMemory;
+                continue;
+            },
             else => {
                 out.append(arena, inst) catch return error.OutOfMemory;
                 if (inst.isUnconditionalTransfer()) {
@@ -7005,6 +8988,734 @@ fn outlineSharedShadowStackEpilogue(
     new_root.append(arena, .{ .raw = items[5].raw }) catch return error.OutOfMemory; // global.set 0
     root_list.* = new_root;
     return true;
+}
+
+fn isPureLocalOrConstPush(inst: Instr) bool {
+    return switch (inst) {
+        .local_get, .i32_const, .i64_const, .ref_func => true,
+        .raw => |r| r.len > 0 and (r[0] == 0x43 or r[0] == 0x44 or r[0] == 0xd0),
+        else => false,
+    };
+}
+
+fn isPureConstPush(inst: Instr) bool {
+    return switch (inst) {
+        .i32_const, .i64_const, .ref_func => true,
+        .raw => |r| r.len > 0 and (r[0] == 0x43 or r[0] == 0x44 or r[0] == 0xd0),
+        else => false,
+    };
+}
+
+fn estimateInstrBytes(inst: Instr) usize {
+    return switch (inst) {
+        .nop, .return_, .unreachable_, .numeric_op => 1,
+        .local_get, .local_set, .local_tee, .br, .br_if, .ref_func, .call, .return_call => |v| 1 + leb128.u32Leb128Length(v),
+        .i32_const => |v| blk: {
+            var tmp: [5]u8 = undefined;
+            break :blk 1 + leb128.writeS32Leb128(&tmp, v);
+        },
+        .i64_const => |v| blk: {
+            var tmp: [10]u8 = undefined;
+            break :blk 1 + leb128.writeS64Leb128(&tmp, v);
+        },
+        .raw => |r| r.len,
+        else => 2,
+    };
+}
+
+fn estimateInstrSliceBytes(slice: []const Instr) usize {
+    var total: usize = 0;
+    for (slice) |inst| total += estimateInstrBytes(inst);
+    return total;
+}
+
+fn hashInstrSlice(slice: []const Instr) u64 {
+    var h: u64 = 0xcbf29ce484222325;
+    for (slice) |inst| {
+        const tag_u: u64 = @backingInt(inst);
+        h = (h ^ tag_u) *% 0x100000001b3;
+        switch (inst) {
+            .local_get => |v| h = (h ^ v) *% 0x100000001b3,
+            .local_set => |v| h = (h ^ v) *% 0x100000001b3,
+            .local_tee => |v| h = (h ^ v) *% 0x100000001b3,
+            .i32_const => |v| h = (h ^ @as(u32, @bitCast(v))) *% 0x100000001b3,
+            .i64_const => |v| h = (h ^ @as(u64, @bitCast(v))) *% 0x100000001b3,
+            .ref_func => |v| h = (h ^ v) *% 0x100000001b3,
+            .call => |v| h = (h ^ v) *% 0x100000001b3,
+            .numeric_op => |op| h = (h ^ op) *% 0x100000001b3,
+            .raw => |r| {
+                for (r) |b| h = (h ^ b) *% 0x100000001b3;
+            },
+            else => {},
+        }
+    }
+    return h;
+}
+
+fn instrSliceEql(a: []const Instr, b: []const Instr) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |ia, ib| {
+        if (!instrEql(ia, ib)) return false;
+    }
+    return true;
+}
+
+/// Finds the start index of the minimal complete net-0, branch-free, local-write-free
+/// statement ending at `slice[end_idx - 1]` (e.g. a `defer` store `local.get 0; local.get 17; i32.store offset=4776`).
+fn findTrailingZeroNetStmt(module: *const Mod.Module, slice: []const Instr, end_idx: usize) ?usize {
+    if (end_idx == 0) return null;
+    const last = slice[end_idx - 1];
+    var needed: isize = blk: {
+        if (decodeStoreAccess(last) != null) break :blk 2;
+        switch (last) {
+            .raw => |r| {
+                if (r.len >= 2 and r[0] == 0x24) break :blk 1; // global.set
+                if (r.len >= 2 and r[0] == 0xfc) {
+                    var p: usize = 1;
+                    const sub = readU32(r, &p) catch return null;
+                    if (sub == 0x0a or sub == 0x0b) break :blk 3; // memory.copy / memory.fill
+                }
+                return null;
+            },
+            .call => |fidx| {
+                if (fidx >= module.funcs.items.len) return null;
+                const sig = getFuncSignature(module, &module.funcs.items[fidx]) orelse return null;
+                if (sig.results.len != 0) return null;
+                break :blk @intCast(sig.params.len);
+            },
+            else => return null,
+        }
+    };
+
+    var idx = end_idx - 1;
+    var steps: usize = 0;
+    while (needed > 0) {
+        if (idx == 0 or steps >= 12) return null;
+        idx -= 1;
+        steps += 1;
+        const inst = slice[idx];
+        switch (inst) {
+            .local_set, .local_tee, .block, .loop, .if_, .br, .br_if, .br_table, .return_, .unreachable_, .call, .return_call, .return_call_indirect => return null,
+            else => {
+                const eff = valExprStackEffect(inst, null) orelse return null;
+                if (eff.pushes != 1) return null;
+                needed = needed - 1 + eff.pops;
+            },
+        }
+    }
+    return idx;
+}
+
+const DeferStmtCand = struct {
+    hash: u64,
+    slice: []const Instr,
+    count: usize,
+};
+
+fn collectDeferStmtCands(
+    arena: std.mem.Allocator,
+    module: *const Mod.Module,
+    slice: []const Instr,
+    depth: u32,
+    result_arity: usize,
+    cands: *std.ArrayListUnmanaged(DeferStmtCand),
+    cand_map: *std.AutoHashMapUnmanaged(u64, usize),
+) Error!void {
+    for (slice, 0..) |inst, idx| {
+        switch (inst) {
+            .block => |b| try collectDeferStmtCands(arena, module, b.body.items, depth + 1, result_arity, cands, cand_map),
+            .loop => |l| try collectDeferStmtCands(arena, module, l.body.items, depth + 1, result_arity, cands, cand_map),
+            .if_ => |i| {
+                try collectDeferStmtCands(arena, module, i.then_body.items, depth + 1, result_arity, cands, cand_map);
+                if (i.has_else) try collectDeferStmtCands(arena, module, i.else_body.items, depth + 1, result_arity, cands, cand_map);
+            },
+            .br => |l| if (l == depth and idx >= result_arity) {
+                var pushes_ok = true;
+                for (slice[idx - result_arity .. idx]) |p_inst| {
+                    if (!isPureLocalOrConstPush(p_inst)) {
+                        pushes_ok = false;
+                        break;
+                    }
+                }
+                if (pushes_ok) {
+                    if (findTrailingZeroNetStmt(module, slice, idx - result_arity)) |stmt_start| {
+                        const stmt = slice[stmt_start .. idx - result_arity];
+                        try recordDeferStmtCand(arena, stmt, cands, cand_map);
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+    if (depth == 0 and slice.len >= result_arity and slice.len > 0 and !slice[slice.len - 1].isUnconditionalTransfer()) {
+        var pushes_ok = true;
+        for (slice[slice.len - result_arity ..]) |p_inst| {
+            if (!isPureLocalOrConstPush(p_inst)) {
+                pushes_ok = false;
+                break;
+            }
+        }
+        if (pushes_ok) {
+            if (findTrailingZeroNetStmt(module, slice, slice.len - result_arity)) |stmt_start| {
+                const stmt = slice[stmt_start .. slice.len - result_arity];
+                try recordDeferStmtCand(arena, stmt, cands, cand_map);
+            }
+        }
+    }
+}
+
+fn recordDeferStmtCand(
+    arena: std.mem.Allocator,
+    stmt: []const Instr,
+    cands: *std.ArrayListUnmanaged(DeferStmtCand),
+    cand_map: *std.AutoHashMapUnmanaged(u64, usize),
+) Error!void {
+    const h = hashInstrSlice(stmt);
+    if (cand_map.get(h)) |idx| {
+        if (instrSliceEql(cands.items[idx].slice, stmt)) {
+            cands.items[idx].count += 1;
+            return;
+        }
+        for (cands.items) |*c| {
+            if (c.hash == h and instrSliceEql(c.slice, stmt)) {
+                c.count += 1;
+                return;
+            }
+        }
+    } else {
+        cand_map.put(arena, h, cands.items.len) catch return error.OutOfMemory;
+    }
+    cands.append(arena, .{ .hash = h, .slice = stmt, .count = 1 }) catch return error.OutOfMemory;
+}
+
+fn rewriteDeferExits(
+    arena: std.mem.Allocator,
+    slice: []const Instr,
+    depth: u32,
+    result_arity: usize,
+    target_stmt: []const Instr,
+    out: *InstrList,
+) Error!void {
+    out.ensureTotalCapacity(arena, slice.len + 2) catch return error.OutOfMemory;
+    for (slice, 0..) |inst, idx| {
+        switch (inst) {
+            .block => |b_in| {
+                var b = b_in;
+                var nb: InstrList = .empty;
+                try rewriteDeferExits(arena, b.body.items, depth + 1, result_arity, target_stmt, &nb);
+                b.body = nb;
+                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+            },
+            .loop => |l_in| {
+                var l = l_in;
+                var nb: InstrList = .empty;
+                try rewriteDeferExits(arena, l.body.items, depth + 1, result_arity, target_stmt, &nb);
+                l.body = nb;
+                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+            },
+            .if_ => |i_in| {
+                var i = i_in;
+                var nt: InstrList = .empty;
+                try rewriteDeferExits(arena, i.then_body.items, depth + 1, result_arity, target_stmt, &nt);
+                i.then_body = nt;
+                if (i.has_else) {
+                    var ne: InstrList = .empty;
+                    try rewriteDeferExits(arena, i.else_body.items, depth + 1, result_arity, target_stmt, &ne);
+                    i.else_body = ne;
+                }
+                out.append(arena, .{ .if_ = i }) catch return error.OutOfMemory;
+            },
+            .br => |l| {
+                if (l == depth) {
+                    const need = result_arity + target_stmt.len;
+                    var matched = idx >= need and out.items.len >= need;
+                    if (matched) {
+                        for (slice[idx - result_arity .. idx]) |p_inst| {
+                            if (!isPureLocalOrConstPush(p_inst)) {
+                                matched = false;
+                                break;
+                            }
+                        }
+                        if (matched) {
+                            matched = instrSliceEql(slice[idx - need .. idx - result_arity], target_stmt);
+                        }
+                    }
+                    if (matched) {
+                        out.items.len -= need;
+                        out.appendSlice(arena, slice[idx - result_arity .. idx]) catch return error.OutOfMemory;
+                        out.append(arena, .{ .br = depth }) catch return error.OutOfMemory;
+                    } else {
+                        out.append(arena, .{ .br = depth + 1 }) catch return error.OutOfMemory;
+                    }
+                } else if (l > depth) {
+                    out.append(arena, .{ .br = l + 1 }) catch return error.OutOfMemory;
+                } else {
+                    out.append(arena, inst) catch return error.OutOfMemory;
+                }
+            },
+            .br_if => |l| {
+                if (l >= depth) {
+                    out.append(arena, .{ .br_if = l + 1 }) catch return error.OutOfMemory;
+                } else {
+                    out.append(arena, inst) catch return error.OutOfMemory;
+                }
+            },
+            .br_table => |targets| {
+                var needs_bump = false;
+                for (targets) |t| {
+                    if (t >= depth) {
+                        needs_bump = true;
+                        break;
+                    }
+                }
+                if (needs_bump) {
+                    const nt = arena.alloc(u32, targets.len) catch return error.OutOfMemory;
+                    for (targets, 0..) |t, ti| {
+                        nt[ti] = if (t >= depth) t + 1 else t;
+                    }
+                    out.append(arena, .{ .br_table = nt }) catch return error.OutOfMemory;
+                } else {
+                    out.append(arena, inst) catch return error.OutOfMemory;
+                }
+            },
+            else => out.append(arena, inst) catch return error.OutOfMemory,
+        }
+    }
+
+    if (depth == 0 and slice.len > 0 and !slice[slice.len - 1].isUnconditionalTransfer()) {
+        const need = result_arity + target_stmt.len;
+        var matched = slice.len >= need and out.items.len >= need;
+        if (matched) {
+            for (slice[slice.len - result_arity ..]) |p_inst| {
+                if (!isPureLocalOrConstPush(p_inst)) {
+                    matched = false;
+                    break;
+                }
+            }
+            if (matched) {
+                matched = instrSliceEql(slice[slice.len - need .. slice.len - result_arity], target_stmt);
+            }
+        }
+        if (matched) {
+            out.items.len -= need;
+            out.appendSlice(arena, slice[slice.len - result_arity ..]) catch return error.OutOfMemory;
+        } else {
+            out.append(arena, .{ .br = 1 }) catch return error.OutOfMemory;
+        }
+    }
+}
+
+/// Hoists a repeated `defer` statement suffix (e.g. `env.label_top = label_base`) out of
+/// matching exits targeting `exit_blk` into an inner `@defer` wrapper block, bypassing
+/// non-matching (e.g. pre-`defer`) exits by bumping their branch depth by +1.
+fn mergeSharedExitDefer(
+    arena: std.mem.Allocator,
+    module: *const Mod.Module,
+    exit_blk: *BlockInstr,
+) Error!bool {
+    const ar = blockTypeArity(module, exit_blk.block_type) orelse return false;
+    if (ar.params != 0 or ar.results > 4) return false;
+
+    var cands: std.ArrayListUnmanaged(DeferStmtCand) = .empty;
+    var cand_map: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    try collectDeferStmtCands(arena, module, exit_blk.body.items, 0, ar.results, &cands, &cand_map);
+
+    var best_idx: ?usize = null;
+    var best_savings: usize = 0;
+    for (cands.items, 0..) |c, ci| {
+        if (c.count < 4) continue;
+        const stmt_bytes = estimateInstrSliceBytes(c.slice);
+        if (stmt_bytes < 3) continue;
+        const savings = (c.count - 1) * stmt_bytes;
+        if (savings > 10 and savings > best_savings) {
+            best_savings = savings;
+            best_idx = ci;
+        }
+    }
+    const chosen = cands.items[best_idx orelse return false];
+
+    var inner_body: InstrList = .empty;
+    try rewriteDeferExits(arena, exit_blk.body.items, 0, ar.results, chosen.slice, &inner_body);
+
+    var new_outer: InstrList = .empty;
+    new_outer.ensureTotalCapacity(arena, 1 + chosen.slice.len) catch return error.OutOfMemory;
+    new_outer.append(arena, .{
+        .block = .{
+            .block_type = exit_blk.block_type,
+            .body = inner_body,
+        },
+    }) catch return error.OutOfMemory;
+    new_outer.appendSlice(arena, chosen.slice) catch return error.OutOfMemory;
+    exit_blk.body = new_outer;
+    return true;
+}
+
+const ConstExitCand = struct {
+    hash: u64,
+    tuple: []const Instr,
+    count: usize,
+    tuple_bytes: usize,
+};
+
+fn collectConstExitCands(
+    arena: std.mem.Allocator,
+    slice: []const Instr,
+    depth: u32,
+    result_arity: usize,
+    cands: *std.ArrayListUnmanaged(ConstExitCand),
+    cand_map: *std.AutoHashMapUnmanaged(u64, usize),
+) Error!void {
+    for (slice, 0..) |inst, idx| {
+        switch (inst) {
+            .block => |b| try collectConstExitCands(arena, b.body.items, depth + 1, result_arity, cands, cand_map),
+            .loop => |l| try collectConstExitCands(arena, l.body.items, depth + 1, result_arity, cands, cand_map),
+            .if_ => |i| {
+                try collectConstExitCands(arena, i.then_body.items, depth + 1, result_arity, cands, cand_map);
+                if (i.has_else) try collectConstExitCands(arena, i.else_body.items, depth + 1, result_arity, cands, cand_map);
+            },
+            .br => |l| if (l == depth and idx >= result_arity) {
+                const tup = slice[idx - result_arity .. idx];
+                var all_const = true;
+                for (tup) |p_inst| {
+                    if (!isPureConstPush(p_inst)) {
+                        all_const = false;
+                        break;
+                    }
+                }
+                if (all_const) {
+                    const h = hashInstrSlice(tup);
+                    var found = false;
+                    if (cand_map.get(h)) |ci| {
+                        if (instrSliceEql(cands.items[ci].tuple, tup)) {
+                            cands.items[ci].count += 1;
+                            found = true;
+                        } else {
+                            for (cands.items) |*c| {
+                                if (c.hash == h and instrSliceEql(c.tuple, tup)) {
+                                    c.count += 1;
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        cand_map.put(arena, h, cands.items.len) catch return error.OutOfMemory;
+                    }
+                    if (!found) {
+                        cands.append(arena, .{
+                            .hash = h,
+                            .tuple = tup,
+                            .count = 1,
+                            .tuple_bytes = estimateInstrSliceBytes(tup),
+                        }) catch return error.OutOfMemory;
+                    }
+                }
+            },
+            else => {},
+        }
+    }
+}
+
+fn rewriteConstExits(
+    arena: std.mem.Allocator,
+    slice: []const Instr,
+    depth: u32,
+    result_arity: usize,
+    selected: []const ConstExitCand,
+    out: *InstrList,
+) Error!void {
+    const m: u32 = @intCast(selected.len);
+    out.ensureTotalCapacity(arena, slice.len + 1) catch return error.OutOfMemory;
+    for (slice, 0..) |inst, idx| {
+        switch (inst) {
+            .block => |b_in| {
+                var b = b_in;
+                var nb: InstrList = .empty;
+                try rewriteConstExits(arena, b.body.items, depth + 1, result_arity, selected, &nb);
+                b.body = nb;
+                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+            },
+            .loop => |l_in| {
+                var l = l_in;
+                var nb: InstrList = .empty;
+                try rewriteConstExits(arena, l.body.items, depth + 1, result_arity, selected, &nb);
+                l.body = nb;
+                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+            },
+            .if_ => |i_in| {
+                var i = i_in;
+                var nt: InstrList = .empty;
+                try rewriteConstExits(arena, i.then_body.items, depth + 1, result_arity, selected, &nt);
+                i.then_body = nt;
+                if (i.has_else) {
+                    var ne: InstrList = .empty;
+                    try rewriteConstExits(arena, i.else_body.items, depth + 1, result_arity, selected, &ne);
+                    i.else_body = ne;
+                }
+                out.append(arena, .{ .if_ = i }) catch return error.OutOfMemory;
+            },
+            .br => |l| {
+                if (l == depth) {
+                    var match_idx: ?u32 = null;
+                    if (idx >= result_arity and out.items.len >= result_arity) {
+                        const tup = slice[idx - result_arity .. idx];
+                        for (selected, 0..) |sel, si| {
+                            if (instrSliceEql(tup, sel.tuple)) {
+                                match_idx = @intCast(si);
+                                break;
+                            }
+                        }
+                    }
+                    if (match_idx) |si| {
+                        out.items.len -= result_arity;
+                        out.append(arena, .{ .br = depth + si }) catch return error.OutOfMemory;
+                    } else {
+                        out.append(arena, .{ .br = depth + m }) catch return error.OutOfMemory;
+                    }
+                } else if (l > depth) {
+                    out.append(arena, .{ .br = l + m }) catch return error.OutOfMemory;
+                } else {
+                    out.append(arena, inst) catch return error.OutOfMemory;
+                }
+            },
+            .br_if => |l| {
+                if (l >= depth) {
+                    out.append(arena, .{ .br_if = l + m }) catch return error.OutOfMemory;
+                } else {
+                    out.append(arena, inst) catch return error.OutOfMemory;
+                }
+            },
+            .br_table => |targets| {
+                var needs_bump = false;
+                for (targets) |t| {
+                    if (t >= depth) {
+                        needs_bump = true;
+                        break;
+                    }
+                }
+                if (needs_bump) {
+                    const nt = arena.alloc(u32, targets.len) catch return error.OutOfMemory;
+                    for (targets, 0..) |t, ti| {
+                        nt[ti] = if (t >= depth) t + m else t;
+                    }
+                    out.append(arena, .{ .br_table = nt }) catch return error.OutOfMemory;
+                } else {
+                    out.append(arena, inst) catch return error.OutOfMemory;
+                }
+            },
+            else => out.append(arena, inst) catch return error.OutOfMemory,
+        }
+    }
+
+    if (depth == 0 and slice.len > 0 and !slice[slice.len - 1].isUnconditionalTransfer()) {
+        out.append(arena, .{ .br = m }) catch return error.OutOfMemory;
+    }
+}
+
+/// Outlines up to 6 most frequent constant result-tuple exits (e.g. `(0, 160)` StackUnderflow,
+/// `(0, 159)` StackOverflow) into nested void wrapper blocks inside `exit_blk` so every site
+/// collapses to a single `br @err_C` (enabling `cond_br` folding into `br_if @err_C`).
+fn mergeSharedConstantExits(
+    arena: std.mem.Allocator,
+    module: *const Mod.Module,
+    exit_blk: *BlockInstr,
+) Error!bool {
+    const ar = blockTypeArity(module, exit_blk.block_type) orelse return false;
+    if (ar.params != 0 or ar.results == 0 or ar.results > 4) return false;
+
+    var cands: std.ArrayListUnmanaged(ConstExitCand) = .empty;
+    var cand_map: std.AutoHashMapUnmanaged(u64, usize) = .empty;
+    try collectConstExitCands(arena, exit_blk.body.items, 0, ar.results, &cands, &cand_map);
+    if (cands.items.len == 0) return false;
+
+    const SortCtx = struct {
+        fn lessThan(_: void, a: ConstExitCand, b: ConstExitCand) bool {
+            const sa = a.count * a.tuple_bytes;
+            const sb = b.count * b.tuple_bytes;
+            if (sa != sb) return sa > sb;
+            return a.count > b.count;
+        }
+    };
+    std.mem.sort(ConstExitCand, cands.items, {}, SortCtx.lessThan);
+
+    var selected_buf: [6]ConstExitCand = undefined;
+    var selected_len: usize = 0;
+    for (cands.items) |c| {
+        if (selected_len >= selected_buf.len) break;
+        const min_count: usize = if (ar.results >= 2 and c.tuple_bytes >= 4) 4 else 6;
+        if (c.count < min_count) continue;
+        // Wrapper overhead: `block 0x40` (2 B) + `end` (1 B) + tuple_bytes + `br` (2 B).
+        if (c.count * c.tuple_bytes <= c.tuple_bytes + 9) continue;
+        selected_buf[selected_len] = c;
+        selected_len += 1;
+    }
+    if (selected_len == 0) return false;
+    const selected: []const ConstExitCand = selected_buf[0..selected_len];
+
+    var cur_body: InstrList = .empty;
+    try rewriteConstExits(arena, exit_blk.body.items, 0, ar.results, selected, &cur_body);
+
+    const empty_bt: BlockTypeBytes = .{ .bytes = .{ 0x40, 0, 0, 0, 0 }, .len = 1 };
+    for (selected, 0..) |sel, si| {
+        var wrapped: InstrList = .empty;
+        wrapped.ensureTotalCapacity(arena, 2 + sel.tuple.len) catch return error.OutOfMemory;
+        wrapped.append(arena, .{
+            .block = .{
+                .block_type = empty_bt,
+                .body = cur_body,
+            },
+        }) catch return error.OutOfMemory;
+        wrapped.appendSlice(arena, sel.tuple) catch return error.OutOfMemory;
+        if (si + 1 < selected.len) {
+            wrapped.append(arena, .{ .br = @intCast(selected.len - 1 - si) }) catch return error.OutOfMemory;
+        }
+        cur_body = wrapped;
+    }
+
+    exit_blk.body = cur_body;
+    return true;
+}
+
+fn countDirectReturns(slice: []const Instr) usize {
+    var count: usize = 0;
+    for (slice) |inst| {
+        switch (inst) {
+            .return_ => count += 1,
+            .block => |b| count += countDirectReturns(b.body.items),
+            .loop => |l| count += countDirectReturns(l.body.items),
+            .if_ => |i| {
+                count += countDirectReturns(i.then_body.items);
+                if (i.has_else) count += countDirectReturns(i.else_body.items);
+            },
+            else => {},
+        }
+    }
+    return count;
+}
+
+fn rewriteDirectReturns(
+    arena: std.mem.Allocator,
+    slice: []const Instr,
+    depth: u32,
+    out: *InstrList,
+) Error!void {
+    out.ensureTotalCapacity(arena, slice.len) catch return error.OutOfMemory;
+    for (slice, 0..) |inst, idx| {
+        switch (inst) {
+            .return_ => {
+                if (!(depth == 0 and idx + 1 == slice.len)) {
+                    out.append(arena, .{ .br = depth }) catch return error.OutOfMemory;
+                }
+            },
+            .block => |b_in| {
+                var b = b_in;
+                var nb: InstrList = .empty;
+                try rewriteDirectReturns(arena, b.body.items, depth + 1, &nb);
+                b.body = nb;
+                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+            },
+            .loop => |l_in| {
+                var l = l_in;
+                var nb: InstrList = .empty;
+                try rewriteDirectReturns(arena, l.body.items, depth + 1, &nb);
+                l.body = nb;
+                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+            },
+            .if_ => |i_in| {
+                var i = i_in;
+                var nt: InstrList = .empty;
+                try rewriteDirectReturns(arena, i.then_body.items, depth + 1, &nt);
+                i.then_body = nt;
+                if (i.has_else) {
+                    var ne: InstrList = .empty;
+                    try rewriteDirectReturns(arena, i.else_body.items, depth + 1, &ne);
+                    i.else_body = ne;
+                }
+                out.append(arena, .{ .if_ = i }) catch return error.OutOfMemory;
+            },
+            else => out.append(arena, inst) catch return error.OutOfMemory,
+        }
+    }
+}
+
+fn isOutlinedShadowStackEpilogue(items: []const Instr, is_64: bool) bool {
+    if (items.len != 9) return false;
+    const sub_op = ptrSubOp(is_64);
+    if (items[0] != .raw or !std.mem.eql(u8, items[0].raw, &.{ 0x23, 0x00 })) return false;
+    if (items[1] != .local_tee) return false;
+    const cand_sz = matchPtrConst(items[2], is_64) orelse return false;
+    if (cand_sz <= 0) return false;
+    if (items[3] != .numeric_op or items[3].numeric_op != sub_op) return false;
+    if (items[4] != .local_tee and items[4] != .local_set) return false;
+    if (items[5] != .raw or !std.mem.eql(u8, items[5].raw, &.{ 0x24, 0x00 })) return false;
+    if (items[6] != .block) return false;
+    const sp_save = items[1].local_tee;
+    if (items[7] != .local_get or items[7].local_get != sp_save) return false;
+    if (items[8] != .raw or !std.mem.eql(u8, items[8].raw, &.{ 0x24, 0x00 })) return false;
+    return true;
+}
+
+fn outlineAndMergeSharedExits(
+    arena: std.mem.Allocator,
+    module: *Mod.Module,
+    func: *const Mod.Func,
+    root_list: *InstrList,
+    is_64: bool,
+) Error!bool {
+    var changed = try outlineSharedShadowStackEpilogue(arena, module, func, root_list, is_64);
+
+    if (isOutlinedShadowStackEpilogue(root_list.items, is_64)) {
+        var cur_blk: *BlockInstr = &root_list.items[6].block;
+        // Hoist up to 2 consecutive shared `defer` statements into inner `@defer` blocks.
+        for (0..2) |_| {
+            if (try mergeSharedExitDefer(arena, module, cur_blk)) {
+                changed = true;
+                cur_blk = &cur_blk.body.items[0].block;
+            } else {
+                break;
+            }
+        }
+        if (try mergeSharedConstantExits(arena, module, cur_blk)) {
+            changed = true;
+        }
+        return changed;
+    }
+
+    // Non-shadow-stack multi-return functions: tentatively wrap returns into a shared exit
+    // block and commit only if `defer` or constant-exit tail merging triggers.
+    const items = root_list.items;
+    if (items.len >= 4 and
+        items[items.len - 1].isUnconditionalTransfer() and
+        !hasBranchToDepth(items, 0) and
+        countDirectReturns(items) >= 4)
+    {
+        const sig = getFuncSignature(module, func) orelse return changed;
+        const bt = (try findOrAddEmptyParamBlockType(module, sig.results)) orelse return changed;
+        var rewritten: InstrList = .empty;
+        try rewriteDirectReturns(arena, items, 0, &rewritten);
+        var cand_blk: BlockInstr = .{ .block_type = bt, .body = rewritten };
+        var merged = false;
+        var cur_blk: *BlockInstr = &cand_blk;
+        for (0..2) |_| {
+            if (try mergeSharedExitDefer(arena, module, cur_blk)) {
+                merged = true;
+                cur_blk = &cur_blk.body.items[0].block;
+            } else {
+                break;
+            }
+        }
+        if (try mergeSharedConstantExits(arena, module, cur_blk)) {
+            merged = true;
+        }
+        if (merged) {
+            var new_root: InstrList = .empty;
+            new_root.append(arena, .{ .block = cand_blk }) catch return error.OutOfMemory;
+            root_list.* = new_root;
+            changed = true;
+        }
+    }
+
+    return changed;
 }
 
 // ── Pass A: Constant Folding (i32 and i64) ───────────────────────────────
@@ -8407,20 +11118,374 @@ fn stripRedundantCondTests(out: *InstrList) bool {
     return stripped;
 }
 
-fn simplifyControlFlow(arena: std.mem.Allocator, list: *InstrList) Error!bool {
+fn blockTypeArity(module: *const Mod.Module, bt: BlockTypeBytes) ?struct { params: usize, results: usize } {
+    if (bt.len == 0) return null;
+    if (bt.len == 1) {
+        const b = bt.bytes[0];
+        if (b == 0x40) return .{ .params = 0, .results = 0 };
+        if (isAllowedValTypeByte(b)) return .{ .params = 0, .results = 1 };
+    }
+    var pos: usize = 0;
+    const s33 = readS33(bt.slice(), &pos) catch return null;
+    if (s33 < 0 or s33 >= module.module_types.items.len) return null;
+    return switch (module.module_types.items[@intCast(s33)]) {
+        .func_type => |ft| .{ .params = ft.params.len, .results = ft.results.len },
+        else => null,
+    };
+}
+
+fn blockEndsWithExactStack(module: *const Mod.Module, body: []const Instr, expected_results: usize) bool {
+    var height: isize = 0;
+    for (body) |inst| {
+        switch (inst) {
+            .nop => {},
+            .local_get, .i32_const, .i64_const, .ref_func => height += 1,
+            .local_set, .br_if => {
+                if (height < 1) return false;
+                height -= 1;
+            },
+            .local_tee => {
+                if (height < 1) return false;
+            },
+            .block => |b| {
+                const ar = blockTypeArity(module, b.block_type) orelse return false;
+                const p: isize = @intCast(ar.params);
+                const r: isize = @intCast(ar.results);
+                if (height < p) return false;
+                height = height - p + r;
+            },
+            .loop => |l| {
+                const ar = blockTypeArity(module, l.block_type) orelse return false;
+                const p: isize = @intCast(ar.params);
+                const r: isize = @intCast(ar.results);
+                if (height < p) return false;
+                height = height - p + r;
+            },
+            .if_ => |i| {
+                const ar = blockTypeArity(module, i.block_type) orelse return false;
+                const p: isize = @intCast(ar.params + 1);
+                const r: isize = @intCast(ar.results);
+                if (height < p) return false;
+                height = height - p + r;
+            },
+            .call => |fidx| {
+                if (fidx >= module.funcs.items.len) return false;
+                const sig = getFuncSignature(module, &module.funcs.items[fidx]) orelse return false;
+                const p: isize = @intCast(sig.params.len);
+                const r: isize = @intCast(sig.results.len);
+                if (height < p) return false;
+                height = height - p + r;
+            },
+            .numeric_op => |op| {
+                const delta = depth0StackDelta(op) orelse return false;
+                const pops: isize = if (delta == 0) 1 else if (delta == -1) 2 else return false;
+                if (height < pops) return false;
+                height += delta;
+            },
+            .raw => |r| {
+                if (r.len == 0) return false;
+                switch (r[0]) {
+                    0x11 => {
+                        var pos: usize = 1;
+                        const tidx = readU32(r, &pos) catch return false;
+                        if (tidx >= module.module_types.items.len) return false;
+                        const ft = switch (module.module_types.items[tidx]) {
+                            .func_type => |ft| ft,
+                            else => return false,
+                        };
+                        const p: isize = @intCast(ft.params.len + 1);
+                        const res: isize = @intCast(ft.results.len);
+                        if (height < p) return false;
+                        height = height - p + res;
+                    },
+                    0x1a, 0x24 => {
+                        if (height < 1) return false;
+                        height -= 1;
+                    },
+                    0x1b, 0x1c => {
+                        if (height < 3) return false;
+                        height -= 2;
+                    },
+                    0x23, 0x3f, 0x43, 0x44, 0xd0 => height += 1,
+                    0x25, 0x28...0x35, 0x40, 0xd1 => {
+                        if (height < 1) return false;
+                    },
+                    0x26, 0x36...0x3e => {
+                        if (height < 2) return false;
+                        height -= 2;
+                    },
+                    0xfc => {
+                        var pos: usize = 1;
+                        const sub = readU32(r, &pos) catch return false;
+                        switch (sub) {
+                            0x00...0x07 => if (height < 1) return false,
+                            0x08, 0x0a, 0x0b, 0x0c, 0x0e, 0x11 => {
+                                if (height < 3) return false;
+                                height -= 3;
+                            },
+                            0x09, 0x0d => {},
+                            0x10 => height += 1,
+                            0x13, 0x14 => {
+                                if (height < 4) return false;
+                                height -= 2;
+                            },
+                            0x15, 0x16 => {
+                                if (height < 2) return false;
+                            },
+                            else => return false,
+                        }
+                    },
+                    0xfd => {
+                        var pos: usize = 1;
+                        const sub = readU32(r, &pos) catch return false;
+                        const delta = depth0SimdStackDelta(sub) orelse return false;
+                        const pops: isize = switch (sub) {
+                            0x0c => 0,
+                            0x0b, 0x58...0x5b => 2,
+                            0x52, 0x105...0x10c, 0x113, 0x114 => 3,
+                            else => if (delta == 0) @as(isize, 1) else if (delta == -1) @as(isize, 2) else return false,
+                        };
+                        if (height < pops) return false;
+                        height += delta;
+                    },
+                    else => return false,
+                }
+            },
+            .unreachable_, .br, .br_table, .return_, .return_call, .return_call_indirect => return false,
+        }
+    }
+    return height == @as(isize, @intCast(expected_results));
+}
+
+const WasmTryGuardInfo = struct {
+    err_local: u32,
+    handler: []const Instr,
+    handler_writes_err: bool,
+};
+
+fn matchWasmTryGuard(b: BlockInstr) ?WasmTryGuardInfo {
+    if (!b.block_type.isEmpty()) return null;
+    const items = b.body.items;
+    if (items.len < 4) return null;
+    if (items[0] != .local_get) return null;
+    if (items[1] != .numeric_op or items[1].numeric_op != 0x45) return null; // i32.eqz
+    if (items[2] != .br_if or items[2].br_if != 0) return null;
+    const err_local = items[0].local_get;
+    const handler = items[3..];
+    if (handler.len == 0 or handler.len > 16) return null;
+    const last = handler[handler.len - 1];
+    switch (last) {
+        .br => |l| if (l == 0) return null,
+        .return_, .unreachable_, .return_call, .return_call_indirect => {},
+        else => return null,
+    }
+    var writes_err = false;
+    for (handler) |h| {
+        switch (h) {
+            .block, .loop, .if_, .br_if, .br_table => return null,
+            .br => |l| if (l == 0) return null,
+            .local_set => |x| if (x == err_local) {
+                writes_err = true;
+            },
+            .local_tee => |x| if (x == err_local) {
+                writes_err = true;
+            },
+            else => {},
+        }
+    }
+    return .{
+        .err_local = err_local,
+        .handler = handler,
+        .handler_writes_err = writes_err,
+    };
+}
+
+fn findWasmConstErrAssignBefore(slice: []const Instr, exit_idx: usize, err_local: u32) ?i32 {
+    var scanned: usize = 0;
+    var idx = exit_idx;
+    while (idx > 0 and scanned < 8) {
+        idx -= 1;
+        const inst = slice[idx];
+        if (inst == .nop) continue;
+        scanned += 1;
+        switch (inst) {
+            .local_set => |x| if (x == err_local) {
+                if (idx == 0) return null;
+                if (slice[idx - 1] == .i32_const) return slice[idx - 1].i32_const;
+                return null;
+            },
+            .local_tee => |x| if (x == err_local) {
+                if (idx == 0) return null;
+                if (slice[idx - 1] == .i32_const) return slice[idx - 1].i32_const;
+                return null;
+            },
+            .local_get => |x| if (x == err_local) return null,
+            .block, .loop, .if_, .br, .br_if, .br_table, .return_, .unreachable_, .call, .return_call, .return_call_indirect => return null,
+            .raw => |r| if (r.len > 0 and r[0] == 0x11) return null, // call_indirect
+            else => {},
+        }
+    }
+    return null;
+}
+
+fn checkWasmTryBlockExits(
+    slice: []const Instr,
+    depth: u32,
+    val_blk: bool,
+    err_local: u32,
+    non_zero_exits: *usize,
+    node_budget: *usize,
+) bool {
+    if (slice.len > node_budget.*) return false;
+    node_budget.* -= slice.len;
+    for (slice, 0..) |inst, idx| {
+        switch (inst) {
+            .block => |b| if (!checkWasmTryBlockExits(b.body.items, depth + 1, val_blk, err_local, non_zero_exits, node_budget)) return false,
+            .loop => |l| if (!checkWasmTryBlockExits(l.body.items, depth + 1, val_blk, err_local, non_zero_exits, node_budget)) return false,
+            .if_ => |i| {
+                if (!checkWasmTryBlockExits(i.then_body.items, depth + 1, val_blk, err_local, non_zero_exits, node_budget)) return false;
+                if (i.has_else and !checkWasmTryBlockExits(i.else_body.items, depth + 1, val_blk, err_local, non_zero_exits, node_budget)) return false;
+            },
+            .br_if => |l| if (l == depth) return false,
+            .br_table => |targets| {
+                for (targets) |t| {
+                    if (t == depth) return false;
+                }
+            },
+            .br => |l| if (l == depth) {
+                const c: i32 = if (val_blk) blk_c: {
+                    if (idx == 0 or slice[idx - 1] != .i32_const) return false;
+                    break :blk_c slice[idx - 1].i32_const;
+                } else (findWasmConstErrAssignBefore(slice, idx, err_local) orelse return false);
+                if (c != 0) non_zero_exits.* += 1;
+            },
+            else => {},
+        }
+    }
+    if (depth == 0) {
+        if (slice.len == 0) return false;
+        if (!slice[slice.len - 1].isUnconditionalTransfer()) {
+            const c: i32 = if (val_blk) blk_fc: {
+                if (slice[slice.len - 1] != .i32_const) return false;
+                break :blk_fc slice[slice.len - 1].i32_const;
+            } else (findWasmConstErrAssignBefore(slice, slice.len, err_local) orelse return false);
+            if (c != 0) non_zero_exits.* += 1;
+        }
+    }
+    return true;
+}
+
+fn appendClonedWasmHandler(
+    arena: std.mem.Allocator,
+    out: *InstrList,
+    handler: []const Instr,
+    err_local: u32,
+    const_val: i32,
+    substitute_err: bool,
+    depth_shift: u32,
+) Error!void {
+    for (handler) |h| {
+        var copy = h;
+        if (substitute_err and copy == .local_get and copy.local_get == err_local) {
+            copy = .{ .i32_const = const_val };
+        } else if (copy == .br) {
+            copy = .{ .br = copy.br + depth_shift };
+        }
+        out.append(arena, copy) catch return error.OutOfMemory;
+    }
+}
+
+fn rewriteWasmTryBlockExits(
+    arena: std.mem.Allocator,
+    list: *InstrList,
+    depth: u32,
+    val_blk: bool,
+    err_local: u32,
+    handler: []const Instr,
+    substitute_err: bool,
+) Error!void {
+    const items = list.items;
+    var out: InstrList = .empty;
+    out.ensureTotalCapacity(arena, items.len + 4) catch return error.OutOfMemory;
+
+    for (items, 0..) |inst, idx| {
+        switch (inst) {
+            .block => |b_in| {
+                var b = b_in;
+                try rewriteWasmTryBlockExits(arena, &b.body, depth + 1, val_blk, err_local, handler, substitute_err);
+                out.append(arena, .{ .block = b }) catch return error.OutOfMemory;
+            },
+            .loop => |l_in| {
+                var l = l_in;
+                try rewriteWasmTryBlockExits(arena, &l.body, depth + 1, val_blk, err_local, handler, substitute_err);
+                out.append(arena, .{ .loop = l }) catch return error.OutOfMemory;
+            },
+            .if_ => |i_in| {
+                var i = i_in;
+                try rewriteWasmTryBlockExits(arena, &i.then_body, depth + 1, val_blk, err_local, handler, substitute_err);
+                if (i.has_else) {
+                    try rewriteWasmTryBlockExits(arena, &i.else_body, depth + 1, val_blk, err_local, handler, substitute_err);
+                }
+                out.append(arena, .{ .if_ = i }) catch return error.OutOfMemory;
+            },
+            .br => |l| {
+                if (l == depth) {
+                    if (val_blk) {
+                        const c = items[idx - 1].i32_const;
+                        out.append(arena, .{ .local_set = err_local }) catch return error.OutOfMemory;
+                        if (c != 0) {
+                            try appendClonedWasmHandler(arena, &out, handler, err_local, c, substitute_err, depth);
+                        } else {
+                            out.append(arena, inst) catch return error.OutOfMemory;
+                        }
+                    } else {
+                        const c = findWasmConstErrAssignBefore(items, idx, err_local).?;
+                        if (c != 0) {
+                            try appendClonedWasmHandler(arena, &out, handler, err_local, c, substitute_err, depth);
+                        } else {
+                            out.append(arena, inst) catch return error.OutOfMemory;
+                        }
+                    }
+                } else {
+                    out.append(arena, inst) catch return error.OutOfMemory;
+                }
+            },
+            else => out.append(arena, inst) catch return error.OutOfMemory,
+        }
+    }
+
+    if (depth == 0 and items.len > 0 and !items[items.len - 1].isUnconditionalTransfer()) {
+        if (val_blk) {
+            const c = items[items.len - 1].i32_const;
+            out.append(arena, .{ .local_set = err_local }) catch return error.OutOfMemory;
+            if (c != 0) {
+                try appendClonedWasmHandler(arena, &out, handler, err_local, c, substitute_err, 0);
+            }
+        } else {
+            const c = findWasmConstErrAssignBefore(items, items.len, err_local).?;
+            if (c != 0) {
+                try appendClonedWasmHandler(arena, &out, handler, err_local, c, substitute_err, 0);
+            }
+        }
+    }
+
+    list.* = out;
+}
+
+fn simplifyControlFlow(arena: std.mem.Allocator, module: *const Mod.Module, list: *InstrList) Error!bool {
     var changed = false;
 
     for (list.items) |*inst| {
         switch (inst.*) {
             .block => |*b| {
-                if (try simplifyControlFlow(arena, &b.body)) changed = true;
+                if (try simplifyControlFlow(arena, module, &b.body)) changed = true;
             },
             .loop => |*l| {
-                if (try simplifyControlFlow(arena, &l.body)) changed = true;
+                if (try simplifyControlFlow(arena, module, &l.body)) changed = true;
             },
             .if_ => |*i| {
-                if (try simplifyControlFlow(arena, &i.then_body)) changed = true;
-                if (i.has_else and try simplifyControlFlow(arena, &i.else_body)) changed = true;
+                if (try simplifyControlFlow(arena, module, &i.then_body)) changed = true;
+                if (i.has_else and try simplifyControlFlow(arena, module, &i.else_body)) changed = true;
             },
             else => {},
         }
@@ -8472,17 +11537,110 @@ fn simplifyControlFlow(arena: std.mem.Allocator, list: *InstrList) Error!bool {
             },
             .block => |b_inst_in| {
                 var b_inst = b_inst_in;
+
+                // Chained inline `try` jump-threading: thread a guard block
+                // (`local.get $err; i32.eqz; br_if 0; <handler>`) directly into an immediately
+                // preceding void block (Variant A) or `block (result i32); local.set $err` (Variant B).
+                if (matchWasmTryGuard(b_inst)) |guard| blk_thread: {
+                    const val_blk: bool = if (out.items.len >= 1 and
+                        out.items[out.items.len - 1] == .block and
+                        out.items[out.items.len - 1].block.block_type.isEmpty())
+                        false
+                    else if (out.items.len >= 2 and
+                        out.items[out.items.len - 1] == .local_set and
+                        out.items[out.items.len - 1].local_set == guard.err_local and
+                        out.items[out.items.len - 2] == .block and
+                        out.items[out.items.len - 2].block.block_type.len == 1 and
+                        out.items[out.items.len - 2].block.block_type.bytes[0] == 0x7f)
+                        true
+                    else
+                        break :blk_thread;
+
+                    const target_idx = if (val_blk) out.items.len - 2 else out.items.len - 1;
+                    var non_zero_exits: usize = 0;
+                    var node_budget: usize = 2048;
+                    if (!checkWasmTryBlockExits(
+                        out.items[target_idx].block.body.items,
+                        0,
+                        val_blk,
+                        guard.err_local,
+                        &non_zero_exits,
+                        &node_budget,
+                    )) break :blk_thread;
+
+                    const max_exits: usize = if (guard.handler.len <= 4)
+                        12
+                    else if (guard.handler.len <= 12)
+                        4
+                    else
+                        1;
+                    if (non_zero_exits > max_exits) {
+                        break :blk_thread;
+                    }
+
+                    if (val_blk) {
+                        _ = out.pop(); // drop `local.set $err`
+                        out.items[target_idx].block.block_type = .{ .bytes = .{ 0x40, 0, 0, 0, 0 }, .len = 1 };
+                    }
+                    try rewriteWasmTryBlockExits(
+                        arena,
+                        &out.items[target_idx].block.body,
+                        0,
+                        val_blk,
+                        guard.err_local,
+                        guard.handler,
+                        !guard.handler_writes_err,
+                    );
+                    // Strip trailing `br 0` and immediately inline the threaded block if possible
+                    // so enclosing `try` blocks in the same pass see direct constant error exits.
+                    var tb = out.items[target_idx].block;
+                    if (tb.body.items.len > 0 and
+                        tb.body.items[tb.body.items.len - 1] == .br and
+                        tb.body.items[tb.body.items.len - 1].br == 0 and
+                        blockEndsWithExactStack(module, tb.body.items[0 .. tb.body.items.len - 1], 0))
+                    {
+                        tb.body.items.len -= 1;
+                    }
+                    if (canInlineBlock(tb.body.items)) {
+                        _ = out.pop();
+                        decrementOuterLabels(tb.body.items, 0);
+                        out.appendSlice(arena, tb.body.items) catch return error.OutOfMemory;
+                    } else {
+                        out.items[target_idx].block = tb;
+                    }
+                    changed = true;
+                    continue;
+                }
+
+                // Strip redundant trailing `br 0` at the end of a `block` when the block's
+                // top-level stack height matches its result arity exactly.
+                if (b_inst.body.items.len > 0 and
+                    b_inst.body.items[b_inst.body.items.len - 1] == .br and
+                    b_inst.body.items[b_inst.body.items.len - 1].br == 0)
+                {
+                    if (blockTypeArity(module, b_inst.block_type)) |ar| {
+                        if (ar.params == 0 and
+                            blockEndsWithExactStack(module, b_inst.body.items[0 .. b_inst.body.items.len - 1], ar.results))
+                        {
+                            b_inst.body.items.len -= 1;
+                            changed = true;
+                        }
+                    }
+                }
+
                 // Identity `!void` error-forwarding block tail:
                 // `local.set X; block { local.get X; i32.eqz; br_if 0; local.get X; br 1; end }; i32.const 0; br 0`
                 // inside a `block (result i32)` is equivalent to `local.tee X; br 0` (leaving the value on stack).
-                if (b_inst.block_type.len == 1 and b_inst.block_type.bytes[0] == 0x7f and b_inst.body.items.len >= 4) {
+                if (b_inst.block_type.len == 1 and b_inst.block_type.bytes[0] == 0x7f and b_inst.body.items.len >= 3) {
                     const n = b_inst.body.items.len;
-                    if (b_inst.body.items[n - 1] == .br and b_inst.body.items[n - 1].br == 0 and
-                        b_inst.body.items[n - 2] == .i32_const and b_inst.body.items[n - 2].i32_const == 0 and
-                        b_inst.body.items[n - 3] == .block and b_inst.body.items[n - 4] == .local_set)
+                    const has_br0 = b_inst.body.items[n - 1] == .br and b_inst.body.items[n - 1].br == 0;
+                    const base = if (has_br0) n - 1 else n;
+                    if (base >= 3 and
+                        b_inst.body.items[base - 1] == .i32_const and b_inst.body.items[base - 1].i32_const == 0 and
+                        b_inst.body.items[base - 2] == .block and b_inst.body.items[base - 3] == .local_set)
                     {
-                        const x = b_inst.body.items[n - 4].local_set;
-                        const inner = b_inst.body.items[n - 3].block;
+                        const x = b_inst.body.items[base - 3].local_set;
+                        const inner = b_inst.body.items[base - 2].block;
                         if (inner.block_type.isEmpty() and inner.body.items.len == 5 and
                             inner.body.items[0] == .local_get and inner.body.items[0].local_get == x and
                             inner.body.items[1] == .numeric_op and inner.body.items[1].numeric_op == 0x45 and
@@ -8490,9 +11648,8 @@ fn simplifyControlFlow(arena: std.mem.Allocator, list: *InstrList) Error!bool {
                             inner.body.items[3] == .local_get and inner.body.items[3].local_get == x and
                             inner.body.items[4] == .br and inner.body.items[4].br == 1)
                         {
-                            b_inst.body.items[n - 4] = .{ .local_tee = x };
-                            b_inst.body.items[n - 3] = .{ .br = 0 };
-                            b_inst.body.items.len = n - 2;
+                            b_inst.body.items[base - 3] = .{ .local_tee = x };
+                            b_inst.body.items.len = base - 2;
                             changed = true;
                         }
                     }
@@ -14659,14 +17816,17 @@ test "Optimizer: contiguous constant scalar store coalescing and trailing self-o
         defer allocator.free(wasm);
 
         var has_simd_cache: ?bool = null;
+        var ro_cache = [_]u8{ 0, 0 };
+        var pr_cache: ParamRangeCache = .empty;
+        defer pr_cache.deinit(allocator);
         var func_arena = std.heap.ArenaAllocator.init(allocator);
         defer func_arena.deinit();
-        _ = try optimizeFuncBody(allocator, func_arena.allocator(), &mod, &mod.funcs.items[0], .fast, false, &has_simd_cache);
+        _ = try optimizeFuncBody(allocator, func_arena.allocator(), &mod, &mod.funcs.items[0], .fast, false, &has_simd_cache, &ro_cache, &pr_cache);
         _ = func_arena.reset(.retain_capacity);
         try testing.expectEqual(@as(?bool, false), has_simd_cache);
         // Verify `has_simd_cache` is reused directly without rescanning `mod`:
         has_simd_cache = true;
-        _ = try optimizeFuncBody(allocator, func_arena.allocator(), &mod, &mod.funcs.items[1], .fast, false, &has_simd_cache);
+        _ = try optimizeFuncBody(allocator, func_arena.allocator(), &mod, &mod.funcs.items[1], .fast, false, &has_simd_cache, &ro_cache, &pr_cache);
         try testing.expectEqual(@as(?bool, true), has_simd_cache);
         {
             var arena_state = std.heap.ArenaAllocator.init(allocator);
@@ -16303,5 +19463,629 @@ test "Optimizer: .fast single-caller medium loop/call_indirect, pre-loop-call he
         var mod_fast = try reader.readModule(allocator, opt_fast);
         defer mod_fast.deinit();
         try testing.expectEqual(@as(usize, 1), mod_fast.funcs.items.len);
+    }
+}
+
+test "Optimizer: defer/constant-exit tail merging, chained try jump-threading, untee'd load forwarding, and read-only stack-copy call elision (#248)" {
+    const allocator = testing.allocator;
+
+    // 1. Multi-exit shadow-stack function with 1 pre-defer early return + 6 post-defer
+    //    constant error returns (5x `(0, 160)` via chained `try` + 1x `(0, 159)`):
+    //    verifies `defer` store hoisting (6 stores -> 1), pre-defer return bypassing `@defer`,
+    //    shared constant-error wrapper block, post-outline `cond_br` folding + comparison inversion,
+    //    and straight-line untee'd duplicate load forwarding (`i32.load 4` x2 -> 1).
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        // type 0: (param i32, i32) -> (result i32, i32)
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{ .i32, .i32 }),
+            .results = try allocator.dupe(types.ValType, &.{ .i32, .i32 }),
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // locals: 0=env, 1=saved_label, 2=sp_save, 3=fp, 4=err_inner, 5=err_outer, 6=val
+        var code: std.ArrayListUnmanaged(u8) = .empty;
+        defer code.deinit(allocator);
+        // Shadow-stack prologue (64 bytes; SLEB128 +64 = 0xc0, 0x00)
+        try code.appendSlice(allocator, &[_]u8{
+            0x23, 0x00, 0x22, 0x02, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x03, 0x24, 0x00,
+            // Pre-defer early return (must NOT run `defer` store!)
+            0x02, 0x40, // block
+            0x20, 0x01, 0x0d, 0x00, // local.get 1; br_if 0
+            0x41, 0x00, 0x41, 0xa8, 0x01, // i32.const 0; i32.const 168
+            0x20, 0x02, 0x24, 0x00, 0x0f, // restore sp; return
+            0x0b, // end
+        });
+        // 5 chained `try` checks sharing `defer env[16] = saved_label` + `(0, 160)` (0xa0, 0x01),
+        // with duplicate untee'd `local.get 0; i32.load 4` on the first check.
+        for (0..5) |arm| {
+            try code.appendSlice(allocator, &[_]u8{
+                // Outer void block (popI32 shape)
+                0x02, 0x40,
+                // Inner void block (pop shape)
+                0x02, 0x40,
+                0x02, 0x40,
+                0x20, 0x00, 0x28, 0x02, 0x04, // local.get 0; i32.load offset=4
+                0x20, 0x01, 0x49, // i32.lt_u (inverts to i32.ge_u 0x4f after cond_br fold!)
+                0x0d, 0x00, // br_if 0
+                0x41, 0xa0, 0x01, 0x21, 0x04, // i32.const 160; local.set 4
+                0x0c, 0x01, // br 1
+                0x0b, // end
+                // Duplicate untee'd load of offset=4 (no intervening store!):
+                0x20, 0x00, 0x28, 0x02, 0x04, 0x21, 0x06, // local.get 0; i32.load 4; local.set 6
+                0x41, 0x00, 0x21, 0x04, // i32.const 0; local.set 4
+                0x0c, 0x00, // br 0
+                0x0b, // end inner
+                // Inner guard
+                0x02,
+                0x40,
+                0x20,
+                0x04,
+                0x45,
+                0x0d,
+                0x00,
+                0x20,
+                0x04,
+                0x21,
+                0x05,
+                0x0c,
+                0x01,
+                0x0b,
+                0x41,
+                0x00,
+                0x21,
+                0x05,
+                0x0c,
+                0x00,
+                0x0b, // end outer
+                // Outer guard with defer store `env[16] = saved_label`
+                0x02,
+                0x40,
+                0x20,
+                0x05,
+                0x45,
+                0x0d,
+                0x00,
+                0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x10, // env.store16 = saved_label
+                0x41, 0x00, 0x20, 0x05, 0x20, 0x02, 0x24,
+                0x00, 0x0f, 0x0b,
+            });
+            // Intervening store to break load forwarding between arms and keep `fp` live
+            try code.appendSlice(allocator, &[_]u8{
+                0x20, 0x03, 0x20, 0x06, 0x41, @intCast(arm + 1), 0x6a, 0x36, 0x02, 0x00,
+            });
+        }
+        // Value-block `block (result i32)` + `local.set` + `try` guard (pushI32 shape) with error 159
+        try code.appendSlice(allocator, &[_]u8{
+            0x02, 0x7f, // redundant outer wrapper
+            0x02, 0x7f, // inner push()
+            0x02, 0x40,
+            0x20, 0x00, 0x28, 0x02, 0x08, // load 8
+            0x20, 0x01, 0x49, // i32.lt_u
+            0x0d, 0x00, // br_if 0
+            0x41, 0x9f, 0x01, 0x0c, 0x01, // i32.const 159; br 1
+            0x0b, 0x41, 0x00, 0x0c, 0x00,
+            0x0b, 0x0c, 0x00, 0x0b, 0x21,
+            0x05, 0x02, 0x40, 0x20, 0x05,
+            0x45, 0x0d, 0x00,
+            0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x10, // defer store
+            0x41, 0x00, 0x20, 0x05, 0x20, 0x02, 0x24,
+            0x00, 0x0f, 0x0b,
+            // Normal exit with `defer` store
+            0x20, 0x00, 0x20, 0x01,
+            0x36, 0x02, 0x10, 0x20, 0x03, 0x28, 0x02,
+            0x00, 0x21, 0x06, 0x20, 0x06, 0x41, 0x00,
+            0x20, 0x02, 0x24, 0x00, 0x0f, 0x0b,
+        });
+
+        var f0: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = code.items };
+        for (0..5) |_| try f0.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f0);
+        try mod.exports.append(allocator, .{ .name = "switch_defer", .kind = .func, .var_ = .{ .index = 0 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        const opt_bytes = opt_mod.funcs.items[0].code_bytes;
+        var store16_cnt: usize = 0;
+        var load4_cnt: usize = 0;
+        var const160_cnt: usize = 0;
+        var has_ge_u = false;
+        var p: usize = 0;
+        while (p < opt_bytes.len) {
+            const dec = try instr.decode(opt_bytes, &p);
+            if (dec.prefix == 0 and dec.code == 0x36) {
+                var mp = p;
+                _ = try readU32(opt_bytes, &mp);
+                const off = try readU64(opt_bytes, &mp);
+                if (off == 16) store16_cnt += 1;
+            } else if (dec.prefix == 0 and dec.code == 0x28) {
+                var mp = p;
+                _ = try readU32(opt_bytes, &mp);
+                const off = try readU64(opt_bytes, &mp);
+                if (off == 4) load4_cnt += 1;
+            } else if (dec.prefix == 0 and dec.code == 0x41) {
+                var mp = p;
+                const c = try readS32(opt_bytes, &mp);
+                if (c == 160) const160_cnt += 1;
+            } else if (dec.prefix == 0 and dec.code == 0x4f) {
+                has_ge_u = true;
+            }
+            try instr.skipImmediates(dec.shape, opt_bytes, &p);
+        }
+        // All 7 duplicated `defer` stores (`offset=16`) merged into 1!
+        try testing.expectEqual(@as(usize, 1), store16_cnt);
+        // All 5 duplicated `(0, 160)` error pushes merged into 1 shared constant-error block!
+        try testing.expectEqual(@as(usize, 1), const160_cnt);
+        // All 10 duplicate `i32.load 4` loads collapsed to 1 via untee'd load forwarding + non-aliasing `fp` stores!
+        try testing.expectEqual(@as(usize, 1), load4_cnt);
+        // `i32.lt_u` inside pushI32's folded cond_br inverted to `i32.ge_u` (0x4d)!
+        try testing.expect(has_ge_u);
+    }
+
+    // 2. `local.tee X; drop` folds to `local.set X`, and non-exact-stack trailing `br 0` is preserved.
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = try allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // func 0: `local.get 0; i32.const 1; i32.add; local.tee 1; drop; block { i32.const 99; br 0 }; local.get 1`
+        const code = [_]u8{
+            0x20, 0x00, 0x41, 0x01, 0x6a,
+            0x22, 0x01, 0x1a, // local.tee 1; drop -> local.set 1
+            0x02, 0x40, 0x41, 0x63, 0x0c, 0x00, 0x0b, // non-exact stack trailing br 0 (must keep!)
+            0x20, 0x01, 0x0b,
+        };
+        var f0: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &code };
+        try f0.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f0);
+        try mod.exports.append(allocator, .{ .name = "tee_drop_and_br0", .kind = .func, .var_ = .{ .index = 0 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        const opt_bytes = opt_mod.funcs.items[0].code_bytes;
+        var has_drop = false;
+        var has_br = false;
+        var p: usize = 0;
+        while (p < opt_bytes.len) {
+            const dec = try instr.decode(opt_bytes, &p);
+            if (dec.prefix == 0 and dec.code == 0x1a) has_drop = true;
+            if (dec.prefix == 0 and dec.code == 0x0c) has_br = true;
+            try instr.skipImmediates(dec.shape, opt_bytes, &p);
+        }
+        try testing.expect(!has_drop);
+        try testing.expect(has_br);
+    }
+
+    // 3. `eliminateReadOnlyStackCopyCalls`:
+    //    - Positive: eliminates dead 32-byte `memory.copy(fp+0, src, 32)` before read-only callee
+    //      inside a loop alongside a bounded `fp`-receiving helper (`fp + 32`).
+    //    - Negative A: preserves `memory.copy` before a mutating callee (contains `i32.store`).
+    //    - Negative B: preserves `memory.copy` when `fp + 0` is read after the read-only call.
+    //    - Negative C: preserves `memory.copy` when callee reads past `copy_len` (`offset=32` > 32).
+    {
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        // type 0: (i32) -> (i32)
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = try allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+        // type 1: (i32) -> ()
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = &.{},
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // Build non-inlinable (>450 B, exported, with `br_table`) callees so calls remain direct:
+        // func 0: read-only callee reading only within `[0, 20)` (`offset=0` and `offset=16`).
+        const ro_code = [_]u8{
+            0x02, 0x7f, // block (result i32)
+            0x02, 0x40, // block
+            0x20, 0x00, 0x28, 0x02, 0x10, // local.get 0; i32.load offset=16
+            0x0e, 0x01, 0x00, 0x00, // br_table 0 0 (prevents inlining)
+            0x0b, // end
+            0x20, 0x00, 0x28, 0x02, 0x00, // local.get 0; i32.load offset=0
+            0x0b, // end
+            0x0b, // end func
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &ro_code });
+
+        // func 1: mutating callee (writes memory) -> must NOT elide `memory.copy`!
+        const mut_code = [_]u8{
+            0x02, 0x7f,
+            0x02, 0x40,
+            0x41, 0x00, 0x41, 0x01, 0x36, 0x02, 0x00, // mem[0] = 1
+            0x20, 0x00, 0x28, 0x02, 0x10, 0x0e, 0x01,
+            0x00, 0x00, 0x0b, 0x20, 0x00, 0x28, 0x02,
+            0x00, 0x0b, 0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &mut_code });
+
+        // func 2: read-only callee reading past `copy_len = 32` (`offset=32`) -> must NOT elide!
+        const oob_code = [_]u8{
+            0x02, 0x7f,
+            0x02, 0x40,
+            0x20, 0x00, 0x28, 0x02, 0x20, // i32.load offset=32 (> copy_len 32!)
+            0x0e, 0x01, 0x00, 0x00, 0x0b,
+            0x20, 0x00, 0x28, 0x02, 0x00,
+            0x0b, 0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &oob_code });
+
+        // func 3: bounded helper taking `fp + 32` (reads/writes only `[0, 4)` -> `fp + [32, 36)`).
+        const bounded_code = [_]u8{
+            0x02, 0x40,
+            0x20, 0x00,
+            0x20, 0x00,
+            0x28, 0x02,
+            0x00, 0x41,
+            0x01, 0x6a,
+            0x36, 0x02,
+            0x00, 0x20,
+            0x00, 0x28,
+            0x02, 0x00,
+            0x0e, 0x01,
+            0x00, 0x00,
+            0x0b, 0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 1 } }, .code_bytes = &bounded_code });
+
+        // func 4 (positive): loop with `memory.copy(fp+0, p0, 32); call $ro(fp+0)` + `call $bounded(fp+32)`.
+        const pos_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00, // sp_save=1, fp=2, frame=64
+            0x03, 0x40, // loop
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, // memory.copy(fp, p0, 32)
+            0x20, 0x02, 0x10, 0x00, 0x21, 0x03, // local.set 3 = call ro(fp)
+            0x20, 0x02, 0x41, 0x20, 0x6a, 0x10, 0x03, // call bounded(fp + 32)
+            0x20, 0x03, 0x0d, 0x00, // br_if 0
+            0x0b, // end loop
+            0x20,
+            0x03,
+            0x20,
+            0x01,
+            0x24,
+            0x00,
+            0x0f,
+            0x0b,
+        };
+        var f4: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &pos_code };
+        for (0..3) |_| try f4.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f4);
+
+        // func 5 (neg A): calls mutating func 1 -> MUST keep `memory.copy`!
+        const neg_mut_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, 0x20, 0x02,
+            0x10, 0x01, 0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0x24, 0x00, 0x0f, 0x0b,
+        };
+        var f5: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_mut_code };
+        for (0..3) |_| try f5.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f5);
+
+        // func 6 (neg B): reads `fp + 0` AFTER `call $ro(fp)` -> MUST keep `memory.copy`!
+        const neg_live_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, 0x20, 0x02,
+            0x10, 0x00, 0x21, 0x03,
+            0x20, 0x02, 0x28, 0x02, 0x00, 0x20, 0x03, 0x6a, // load fp+0 + res!
+            0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0x24, 0x00,
+            0x0f, 0x0b,
+        };
+        var f6: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_live_code };
+        for (0..3) |_| try f6.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f6);
+
+        // func 7 (neg C): calls func 2 reading offset=32 (> copy_len=32) -> MUST keep `memory.copy`!
+        const neg_oob_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, 0x20, 0x02,
+            0x10, 0x02, 0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0x24, 0x00, 0x0f, 0x0b,
+        };
+        var f7: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_oob_code };
+        for (0..3) |_| try f7.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, f7);
+
+        try mod.exports.append(allocator, .{ .name = "ro", .kind = .func, .var_ = .{ .index = 0 } });
+        try mod.exports.append(allocator, .{ .name = "mut", .kind = .func, .var_ = .{ .index = 1 } });
+        try mod.exports.append(allocator, .{ .name = "oob", .kind = .func, .var_ = .{ .index = 2 } });
+        try mod.exports.append(allocator, .{ .name = "bounded", .kind = .func, .var_ = .{ .index = 3 } });
+        try mod.exports.append(allocator, .{ .name = "pos", .kind = .func, .var_ = .{ .index = 4 } });
+        try mod.exports.append(allocator, .{ .name = "neg_mut", .kind = .func, .var_ = .{ .index = 5 } });
+        try mod.exports.append(allocator, .{ .name = "neg_live", .kind = .func, .var_ = .{ .index = 6 } });
+        try mod.exports.append(allocator, .{ .name = "neg_oob", .kind = .func, .var_ = .{ .index = 7 } });
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        const hasMemCopy = struct {
+            fn check(bytes: []const u8) bool {
+                return std.mem.indexOf(u8, bytes, &.{ 0xfc, 0x0a, 0x00, 0x00 }) != null;
+            }
+        }.check;
+
+        try testing.expect(!hasMemCopy(opt_mod.funcs.items[4].code_bytes));
+        try testing.expect(hasMemCopy(opt_mod.funcs.items[5].code_bytes));
+        try testing.expect(hasMemCopy(opt_mod.funcs.items[6].code_bytes));
+        try testing.expect(hasMemCopy(opt_mod.funcs.items[7].code_bytes));
+    }
+
+    // 4. Adversarial soundness regressions for `eliminateReadOnlyStackCopyCalls`:
+    //    - Neg D: read-only callee compares pointer identity (`param == 0`).
+    //    - Neg E: read-only callee reads memory via `global.get 0` (non-param base).
+    //    - Neg F: caller reads `global.get 0` inside frame body.
+    //    - Neg G: conditional callee may-write must not kill liveness before later `fp+0` load.
+    //    - Neg H: forward-sticky alias escape (`a = fp; ...; call ro(fp); global.set 1, a`).
+    //    - Neg I: multi-hop alias+offset escape (`a = fp; b = a + 4; ...; global.set 1, b`).
+    //    - Neg J: intervening load in another call argument before `call ro2`.
+    //    - Overflow guard on `fpMarkRead` / `fpMarkWrite` / `fpIsRangeDead` near `maxInt(u64)`.
+    {
+        var live = fpBitsZero();
+        fpMarkWrite(&live, std.math.maxInt(u64) - 1, 8);
+        try testing.expect(!fpIsRangeDead(live, std.math.maxInt(u64) - 1, 8));
+        fpMarkRead(&live, std.math.maxInt(u64) - 1, 8);
+        try testing.expect(fpBitsEql(live, fpBitsAll()));
+
+        var mod = Mod.Module.init(allocator);
+        defer mod.deinit();
+
+        try mod.memories.append(allocator, .{ .type = .{ .limits = .{ .initial = 1 } } });
+        // global 0: __stack_pointer; global 1: escape sink
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x80, 0x80, 0x04 },
+        });
+        try mod.globals.append(allocator, .{
+            .type = .{ .val_type = .i32, .mutability = .mutable },
+            .init_expr_bytes = &[_]u8{ 0x41, 0x00 },
+        });
+        // type 0: (i32) -> (i32)
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{.i32}),
+            .results = try allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+        // type 1: (i32, i32) -> (i32)
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{ .i32, .i32 }),
+            .results = try allocator.dupe(types.ValType, &.{.i32}),
+        } });
+        try mod.type_meta.append(allocator, .{});
+        // type 2: (i32, i32) -> ()
+        try mod.module_types.append(allocator, .{ .func_type = .{
+            .params = try allocator.dupe(types.ValType, &.{ .i32, .i32 }),
+            .results = &.{},
+        } });
+        try mod.type_meta.append(allocator, .{});
+
+        // func 0: pure read-only callee (`[0, 20)`).
+        const ro_code = [_]u8{
+            0x02, 0x7f, 0x02, 0x40,
+            0x20, 0x00, 0x28, 0x02,
+            0x10, 0x0e, 0x01, 0x00,
+            0x00, 0x0b, 0x20, 0x00,
+            0x28, 0x02, 0x00, 0x0b,
+            0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &ro_code });
+
+        // func 1: read-only callee inspecting pointer identity (`local.get 0; i32.eqz`).
+        const ptr_cmp_code = [_]u8{
+            0x02, 0x7f, 0x02, 0x40,
+            0x20, 0x00, 0x28, 0x02,
+            0x00, 0x0e, 0x01, 0x00,
+            0x00, 0x0b,
+            0x20, 0x00, 0x45, // local.get 0; i32.eqz
+            0x0b, 0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &ptr_cmp_code });
+
+        // func 2: read-only callee also reading memory via `global.get 0`.
+        const other_load_code = [_]u8{
+            0x02, 0x7f, 0x02, 0x40,
+            0x20, 0x00, 0x28, 0x02,
+            0x00, 0x0e, 0x01, 0x00,
+            0x00, 0x0b,
+            0x23, 0x00, 0x28, 0x02, 0x00, // global.get 0; i32.load
+            0x0b, 0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &other_load_code });
+
+        // func 3: conditional may-write callee `if (p1) *(p0) = 0`.
+        const cond_write_code = [_]u8{
+            0x02, 0x40,
+            0x20, 0x01,
+            0x0e, 0x01,
+            0x00, 0x00,
+            0x0b,
+            0x20, 0x01, 0x04, 0x40, // if (p1)
+            0x20, 0x00, 0x41, 0x00, 0x36, 0x02, 0x00, // *p0 = 0
+            0x0b, 0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 2 } }, .code_bytes = &cond_write_code });
+
+        // func 4: 2-arg read-only callee `(extra, ptr) -> i32`.
+        const ro2_code = [_]u8{
+            0x02, 0x7f, 0x02, 0x40,
+            0x20, 0x01, 0x28, 0x02,
+            0x00, 0x0e, 0x01, 0x00,
+            0x00, 0x0b, 0x20, 0x01,
+            0x28, 0x02, 0x00, 0x20,
+            0x00, 0x6a, 0x0b, 0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 1 } }, .code_bytes = &ro2_code });
+
+        // func 5 (Neg D): calls ptr_cmp (func 1).
+        const neg_d_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, 0x20, 0x02,
+            0x10, 0x01, 0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0x24, 0x00, 0x0f, 0x0b,
+        };
+        var fd: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_d_code };
+        for (0..3) |_| try fd.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, fd);
+
+        // func 6 (Neg E): calls other_load (func 2).
+        const neg_e_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, 0x20, 0x02,
+            0x10, 0x02, 0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0x24, 0x00, 0x0f, 0x0b,
+        };
+        var fe: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_e_code };
+        for (0..3) |_| try fe.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, fe);
+
+        // func 7 (Neg F): caller reads `global.get 0; i32.load` after `call ro(fp)`.
+        const neg_f_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, 0x20, 0x02,
+            0x10, 0x00, 0x21, 0x03, 0x23, 0x00, 0x28, 0x02, 0x00, 0x20, 0x03, 0x6a,
+            0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0x24, 0x00, 0x0f, 0x0b,
+        };
+        var ff: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_f_code };
+        for (0..3) |_| try ff.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, ff);
+
+        // func 8 (Neg G): `call cond_write(fp, p1)` between `call ro(fp)` and `load(fp+0)`.
+        const neg_g_code = [_]u8{
+            0x23, 0x00, 0x22, 0x02, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x03, 0x24, 0x00, // sp_save=2, fp=3
+            0x20, 0x03, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, 0x20, 0x03,
+            0x10, 0x00, 0x21, 0x04,
+            0x20, 0x03, 0x20, 0x01, 0x10, 0x03, // call cond_write(fp, p1)
+            0x20, 0x03, 0x28, 0x02, 0x00, 0x20, 0x04, 0x6a, 0x21, 0x04, // load fp+0 + res
+            0x20, 0x04, 0x20, 0x02, 0x24, 0x00, 0x0f, 0x0b,
+        };
+        var fg: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 1 } }, .code_bytes = &neg_g_code };
+        for (0..3) |_| try fg.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, fg);
+
+        // func 9 (Neg H): forward-sticky alias escape (`a = fp; copy; call ro(fp); global.set 1, a`).
+        const neg_h_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x21, 0x04, // local 4 = fp
+            0x20, 0x02, 0x20, 0x00,
+            0x41, 0x20, 0xfc, 0x0a,
+            0x00, 0x00, 0x20, 0x02,
+            0x10, 0x00, 0x21, 0x03,
+            0x20, 0x04, 0x24, 0x01, // global.set 1 = local 4 (escapes fp after ro!)
+            0x20, 0x03, 0x20, 0x01,
+            0x24, 0x00, 0x0f, 0x0b,
+        };
+        var fh: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_h_code };
+        for (0..4) |_| try fh.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, fh);
+
+        // func 10 (Neg I): multi-hop alias+offset escape (`a = fp; b = a + 4; copy; call ro(fp); global.set 1, b`).
+        const neg_i_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x21, 0x04, // local 4 = fp
+            0x20, 0x04, 0x41, 0x04, 0x6a, 0x21, 0x05, // local 5 = local 4 + 4
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc,
+            0x0a, 0x00, 0x00, 0x20, 0x02, 0x10, 0x00,
+            0x21, 0x03,
+            0x20, 0x05, 0x24, 0x01, // global.set 1 = local 5
+            0x20, 0x03, 0x20, 0x01,
+            0x24, 0x00, 0x0f, 0x0b,
+        };
+        var fi: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_i_code };
+        for (0..5) |_| try fi.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, fi);
+
+        // func 11 (Neg J): intervening load in another argument (`memory.copy; load(p1); fp; call ro2`).
+        const neg_j_code = [_]u8{
+            0x23, 0x00, 0x22, 0x02, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x03, 0x24, 0x00, // sp_save=2, fp=3
+            0x20, 0x03, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00,
+            0x20, 0x01, 0x28, 0x02, 0x00, // load(p1) could alias fp!
+            0x20, 0x03, 0x10, 0x04, 0x21,
+            0x04, 0x20, 0x04, 0x20, 0x02,
+            0x24, 0x00, 0x0f, 0x0b,
+        };
+        var fj: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 1 } }, .code_bytes = &neg_j_code };
+        for (0..3) |_| try fj.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, fj);
+
+        // func 12: read-only callee reading memory via SIMD lane load (`v128.load32_lane`).
+        const simd_lane_load_code = [_]u8{
+            0x02, 0x7f, 0x02, 0x40,
+            0x20, 0x00, 0x28, 0x02,
+            0x00, 0x0e, 0x01, 0x00,
+            0x00, 0x0b,
+            0x23, 0x00, // global.get 0 (addr)
+            0xfd, 0x0c, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // v128.const 0
+            0xfd, 0x56, 0x02, 0x00, 0x00, // v128.load32_lane align=2 offset=0 lane=0
+            0xfd, 0x1b, 0x00, // i32x4.extract_lane 0
+            0x0b, 0x0b,
+        };
+        try mod.funcs.append(allocator, .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &simd_lane_load_code });
+
+        // func 13 (Neg K): calls simd_lane_load (func 12).
+        const neg_k_code = [_]u8{
+            0x23, 0x00, 0x22, 0x01, 0x41, 0xc0, 0x00, 0x6b, 0x22, 0x02, 0x24, 0x00,
+            0x20, 0x02, 0x20, 0x00, 0x41, 0x20, 0xfc, 0x0a, 0x00, 0x00, 0x20, 0x02,
+            0x10, 0x0c, 0x21, 0x03, 0x20, 0x03, 0x20, 0x01, 0x24, 0x00, 0x0f, 0x0b,
+        };
+        var fk: Mod.Func = .{ .decl = .{ .type_var = .{ .index = 0 } }, .code_bytes = &neg_k_code };
+        for (0..3) |_| try fk.local_types.append(allocator, .i32);
+        try mod.funcs.append(allocator, fk);
+
+        for (0..14) |fidx| {
+            const exp_names = [_][]const u8{
+                "ro",    "ptr_cmp", "other_load", "cond_write", "ro2",
+                "neg_d", "neg_e",   "neg_f",      "neg_g",      "neg_h",
+                "neg_i", "neg_j",   "simd_lane",  "neg_k",
+            };
+            try mod.exports.append(allocator, .{ .name = exp_names[fidx], .kind = .func, .var_ = .{ .index = @intCast(fidx) } });
+        }
+
+        const wasm = try writer.writeModule(allocator, &mod);
+        defer allocator.free(wasm);
+        const opt = try optimize(allocator, wasm, .{ .optimize_mode = .fast });
+        defer allocator.free(opt);
+        var opt_mod = try reader.readModule(allocator, opt);
+        defer opt_mod.deinit();
+
+        const hasMemCopy = struct {
+            fn check(bytes: []const u8) bool {
+                return std.mem.indexOf(u8, bytes, &.{ 0xfc, 0x0a, 0x00, 0x00 }) != null;
+            }
+        }.check;
+
+        for (5..12) |fidx| {
+            try testing.expect(hasMemCopy(opt_mod.funcs.items[fidx].code_bytes));
+        }
+        try testing.expect(hasMemCopy(opt_mod.funcs.items[13].code_bytes));
     }
 }
