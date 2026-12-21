@@ -2766,6 +2766,11 @@ pub const SEEK = switch (native_os) {
 pub const SHUT = switch (native_os) {
     .linux => linux.SHUT,
     .emscripten => emscripten.SHUT,
+    .wasi, .wasip2, .wasip3 => struct {
+        pub const RD = 1;
+        pub const WR = 2;
+        pub const RDWR = 3;
+    },
     // https://github.com/SerenityOS/serenity/blob/ac44ec5ebc707f9dd0c3d4759a1e17e91db5d74f/Kernel/API/POSIX/sys/socket.h#L40-L42
     else => struct {
         pub const RD = 0;
@@ -4336,6 +4341,15 @@ pub const msghdr = switch (native_os) {
     .watchos,
     .serenity, // https://github.com/SerenityOS/serenity/blob/ac44ec5ebc707f9dd0c3d4759a1e17e91db5d74f/Kernel/API/POSIX/sys/socket.h#L74-L82
     => posix_msghdr,
+    .wasi, .wasip2, .wasip3 => extern struct {
+        name: ?*sockaddr,
+        namelen: socklen_t,
+        iov: [*]iovec,
+        iovlen: c_int,
+        control: ?*anyopaque,
+        controllen: socklen_t,
+        flags: c_int,
+    },
     else => void,
 };
 
@@ -4399,6 +4413,15 @@ pub const msghdr_const = switch (native_os) {
     .watchos,
     .serenity,
     => posix_msghdr_const,
+    .wasi, .wasip2, .wasip3 => extern struct {
+        name: ?*const sockaddr,
+        namelen: socklen_t,
+        iov: [*]const iovec_const,
+        iovlen: c_int,
+        control: ?*const anyopaque,
+        controllen: socklen_t,
+        flags: c_int,
+    },
     else => void,
 };
 
@@ -5071,7 +5094,7 @@ pub const addrinfo = if (builtin.abi.isAndroid()) extern struct {
         next: ?*addrinfo,
     },
     // https://github.com/SerenityOS/serenity/blob/d510d2aeb2facbd8f6c383d70fd1b033e1fee5dd/Userland/Libraries/LibC/netdb.h#L66-L75
-    .openbsd, .serenity => extern struct {
+    .openbsd, .serenity, .wasi, .wasip2, .wasip3 => extern struct {
         flags: AI,
         family: c_int,
         socktype: c_int,
@@ -5416,6 +5439,37 @@ pub const sockaddr = switch (native_os) {
             path: [UNIX_PATH_MAX]u8,
         };
     },
+    .wasi, .wasip2, .wasip3 => extern struct {
+        family: sa_family_t align(16),
+        data: [14]u8,
+
+        pub const SS_MAXSIZE = 48;
+        pub const storage = extern struct {
+            family: sa_family_t align(16),
+            padding: [32]u8 = undefined,
+
+            comptime {
+                assert(@sizeOf(storage) == SS_MAXSIZE);
+                assert(@alignOf(storage) == 16);
+            }
+        };
+        pub const in = extern struct {
+            family: sa_family_t align(16) = AF.INET,
+            port: in_port_t,
+            addr: u32,
+            zero: [8]u8 = @splat(0),
+        };
+        pub const in6 = extern struct {
+            family: sa_family_t align(16) = AF.INET6,
+            port: in_port_t,
+            flowinfo: u32,
+            addr: [16]u8,
+            scope_id: u32,
+        };
+        pub const un = extern struct {
+            family: sa_family_t align(16) = AF.UNIX,
+        };
+    },
     else => void,
 };
 pub const socklen_t = switch (native_os) {
@@ -5430,7 +5484,7 @@ pub const sa_family_t = switch (native_os) {
     .windows => ws2_32.ADDRESS_FAMILY,
     .openbsd, .haiku, .dragonfly, .netbsd, .freebsd, .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => u8,
     // https://github.com/SerenityOS/serenity/blob/ac44ec5ebc707f9dd0c3d4759a1e17e91db5d74f/Kernel/API/POSIX/sys/socket.h#L66
-    .illumos, .serenity => u16,
+    .illumos, .serenity, .wasi, .wasip2, .wasip3 => u16,
     else => void,
 };
 pub const AF = if (builtin.abi.isAndroid()) struct {
@@ -5718,6 +5772,13 @@ pub const AF = if (builtin.abi.isAndroid()) struct {
         pub const INET6 = 3;
         pub const MAX = 4;
     },
+    .wasi, .wasip2, .wasip3 => struct {
+        pub const UNSPEC = 0;
+        pub const INET = 1;
+        pub const INET6 = 2;
+        pub const UNIX = 3;
+        pub const LOCAL = UNIX;
+    },
     else => void,
 };
 pub const PF = if (builtin.abi.isAndroid()) struct {
@@ -5996,6 +6057,13 @@ pub const PF = if (builtin.abi.isAndroid()) struct {
         pub const UNSPEC = AF.UNSPEC;
         pub const MAX = AF.MAX;
     },
+    .wasi, .wasip2, .wasip3 => struct {
+        pub const UNSPEC = AF.UNSPEC;
+        pub const INET = AF.INET;
+        pub const INET6 = AF.INET6;
+        pub const UNIX = AF.UNIX;
+        pub const LOCAL = AF.LOCAL;
+    },
     else => void,
 };
 pub const DT = switch (native_os) {
@@ -6141,6 +6209,22 @@ pub const MSG = switch (native_os) {
         pub const CMSG_CLOEXEC = 0x1000;
         pub const CMSG_CLOFORK = 0x2000;
     },
+    .wasip3 => struct {
+        pub const OOB = 0x0001;
+        pub const PEEK = 0x0002;
+        pub const DONTROUTE = 0x0004;
+        pub const CTRUNC = 0x0008;
+        pub const TRUNC = 0x0020;
+        pub const DONTWAIT = 0x0040;
+        pub const EOR = 0x0080;
+        pub const WAITALL = 0x0100;
+        pub const NOSIGNAL = 0x4000;
+    },
+    .wasi, .wasip2 => struct {
+        pub const PEEK = 0x1;
+        pub const WAITALL = 0x2;
+        pub const TRUNC = 0x1;
+    },
     else => void,
 };
 pub const SOCK = switch (native_os) {
@@ -6245,6 +6329,12 @@ pub const SOCK = switch (native_os) {
         pub const NONBLOCK = 0o4000;
         pub const CLOEXEC = 0o2000000;
     },
+    .wasi, .wasip2, .wasip3 => struct {
+        pub const DGRAM = 5;
+        pub const STREAM = 6;
+        pub const CLOEXEC = 0x2000;
+        pub const NONBLOCK = 0x4000;
+    },
     else => void,
 };
 pub const TCP = switch (native_os) {
@@ -6262,6 +6352,13 @@ pub const TCP = switch (native_os) {
     .serenity => struct {
         pub const NODELAY = 10;
         pub const MAXSEG = 11;
+    },
+    .wasi, .wasip2, .wasip3 => struct {
+        pub const NODELAY = 1;
+        pub const MAXSEG = 2;
+        pub const KEEPIDLE = 4;
+        pub const KEEPINTVL = 5;
+        pub const KEEPCNT = 6;
     },
     else => void,
 };
@@ -6862,10 +6959,18 @@ pub const IPPROTO = switch (native_os) {
         pub const ICMPV6 = 58;
         pub const RAW = 255;
     },
+    .wasi, .wasip2, .wasip3 => struct {
+        pub const IP = 0;
+        pub const ICMP = 1;
+        pub const TCP = 6;
+        pub const UDP = 17;
+        pub const IPV6 = 41;
+        pub const RAW = 255;
+    },
     else => void,
 };
 pub const IP = switch (native_os) {
-    .linux => linux.IP,
+    .linux, .wasi, .wasip2, .wasip3 => linux.IP,
     .freebsd => freebsd.IP,
     .dragonfly => dragonfly.IP,
     .netbsd => netbsd.IP,
@@ -6877,7 +6982,7 @@ pub const IP = switch (native_os) {
     else => void,
 };
 pub const IPV6 = switch (native_os) {
-    .linux => linux.IPV6,
+    .linux, .wasi, .wasip2, .wasip3 => linux.IPV6,
     .freebsd => freebsd.IPV6,
     .dragonfly => dragonfly.IPV6,
     .netbsd => netbsd.IPV6,
@@ -6916,6 +7021,13 @@ pub const SOL = switch (native_os) {
     // https://github.com/SerenityOS/serenity/blob/ac44ec5ebc707f9dd0c3d4759a1e17e91db5d74f/Kernel/API/POSIX/sys/socket.h#L127
     .serenity => struct {
         pub const SOCKET = 1;
+    },
+    .wasi, .wasip2, .wasip3 => struct {
+        pub const SOCKET = 0x7fffffff;
+        pub const IP = 0;
+        pub const TCP = 6;
+        pub const UDP = 17;
+        pub const IPV6 = 41;
     },
     else => void,
 };
@@ -7157,13 +7269,29 @@ pub const SO = switch (native_os) {
         pub const SNDLOWAT = 17;
         pub const RCVLOWAT = 18;
     },
+    .wasi, .wasip2, .wasip3 => struct {
+        pub const REUSEADDR = 2;
+        pub const TYPE = 3;
+        pub const ERROR = 4;
+        pub const BROADCAST = 6;
+        pub const SNDBUF = 7;
+        pub const RCVBUF = 8;
+        pub const KEEPALIVE = 9;
+        pub const LINGER = 13;
+        pub const REUSEPORT = 15;
+        pub const ACCEPTCONN = 30;
+        pub const PROTOCOL = 38;
+        pub const DOMAIN = 39;
+        pub const RCVTIMEO = if (@sizeOf(c_long) == 4) 66 else 20;
+        pub const SNDTIMEO = if (@sizeOf(c_long) == 4) 67 else 21;
+    },
     else => void,
 };
 pub const SOMAXCONN = switch (native_os) {
     .linux => linux.SOMAXCONN,
     .windows => ws2_32.SOMAXCONN,
     // https://github.com/SerenityOS/serenity/blob/ac44ec5ebc707f9dd0c3d4759a1e17e91db5d74f/Kernel/API/POSIX/sys/socket.h#L128
-    .illumos, .serenity => 128,
+    .illumos, .serenity, .wasi, .wasip2, .wasip3 => 128,
     // https://github.com/freebsd/freebsd-src/blob/9ab31f821ad1c6bad474510447387c50bef2c24c/sys/sys/socket.h#L434
     // https://github.com/DragonFlyBSD/DragonFlyBSD/blob/fd3d1949d526ffa646e57037770acd6f2f3bb617/sys/sys/socket.h#L393
     // https://github.com/NetBSD/src/blob/a673fb3f8487e974c669216064f7588207229fea/sys/sys/socket.h#L472
@@ -7565,7 +7693,7 @@ pub const AI = if (builtin.abi.isAndroid()) packed struct(u32) {
     V4MAPPED: bool = false,
     _: u20 = 0,
 } else switch (native_os) {
-    .linux, .emscripten => linux.AI,
+    .linux, .emscripten, .wasi, .wasip2, .wasip3 => linux.AI,
     .dragonfly, .haiku, .freebsd => packed struct(u32) {
         PASSIVE: bool = false,
         CANONNAME: bool = false,
@@ -7636,7 +7764,7 @@ pub const AI = if (builtin.abi.isAndroid()) packed struct(u32) {
 };
 
 pub const NI = switch (native_os) {
-    .linux, .emscripten => packed struct(u32) {
+    .linux, .emscripten, .wasi, .wasip2, .wasip3 => packed struct(u32) {
         NUMERICHOST: bool = false,
         NUMERICSERV: bool = false,
         NOFQDN: bool = false,
@@ -7739,7 +7867,7 @@ pub const EAI = if (builtin.abi.isAndroid()) enum(c_int) {
 
     _,
 } else switch (native_os) {
-    .linux, .emscripten => enum(c_int) {
+    .linux, .emscripten, .wasi, .wasip2, .wasip3 => enum(c_int) {
         BADFLAGS = -1,
         NONAME = -2,
         AGAIN = -3,
@@ -7917,8 +8045,7 @@ pub const Stat = switch (native_os) {
                     .CHARACTER_DEVICE => S.IFCHR,
                     .DIRECTORY => S.IFDIR,
                     .REGULAR_FILE => S.IFREG,
-                    .SOCKET_DGRAM => S.IFSOCK,
-                    .SOCKET_STREAM => S.IFIFO,
+                    .SOCKET_DGRAM, .SOCKET_STREAM => S.IFSOCK,
                     .SYMBOLIC_LINK => S.IFLNK,
                     _ => 0,
                 },

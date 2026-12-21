@@ -12,12 +12,16 @@
 #define SHUT_WR __WASI_SDFLAGS_WR
 #define SHUT_RDWR (SHUT_RD | SHUT_WR)
 
-#ifdef __wasilibc_use_wasip2
-#define MSG_DONTWAIT  0x0040
-#define MSG_NOSIGNAL  0x4000
+#if defined(__wasilibc_use_wasip2) || defined(__wasip3__)
+#define MSG_OOB       0x0001
 #define MSG_PEEK      0x0002
-#define MSG_WAITALL   0x0100
+#define MSG_DONTROUTE 0x0004
+#define MSG_CTRUNC    0x0008
 #define MSG_TRUNC     0x0020
+#define MSG_DONTWAIT  0x0040
+#define MSG_EOR       0x0080
+#define MSG_WAITALL   0x0100
+#define MSG_NOSIGNAL  0x4000
 
 #define SOL_IP     0
 #define SOL_TCP    6
@@ -28,9 +32,12 @@
 
 #define SO_REUSEADDR 2
 #define SO_ERROR 4
+#define SO_BROADCAST 6
 #define SO_SNDBUF 7
 #define SO_RCVBUF 8
 #define SO_KEEPALIVE 9
+#define SO_LINGER 13
+#define SO_REUSEPORT 15
 #define SO_ACCEPTCONN 30
 #define SO_PROTOCOL 38
 #define SO_DOMAIN 39
@@ -43,11 +50,11 @@
 #define SO_SNDTIMEO     21
 #endif
 
-#else // __wasilibc_use_wasip2
+#else // __wasilibc_use_wasip2 || __wasip3__
 #define MSG_PEEK __WASI_RIFLAGS_RECV_PEEK
 #define MSG_WAITALL __WASI_RIFLAGS_RECV_WAITALL
 #define MSG_TRUNC __WASI_ROFLAGS_RECV_DATA_TRUNCATED
-#endif // __wasilibc_use_wasip2
+#endif // __wasilibc_use_wasip2 || __wasip3__
 
 #define SOCK_DGRAM __WASI_FILETYPE_SOCKET_DGRAM
 #define SOCK_STREAM __WASI_FILETYPE_SOCKET_STREAM

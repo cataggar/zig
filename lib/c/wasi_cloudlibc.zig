@@ -118,10 +118,12 @@ comptime {
         symbol(&futimensWasi, "futimens");
         symbol(&mkdiratWasi, "__wasilibc_nocwd_mkdirat_nomode");
         symbol(&utimensatWasi, "__wasilibc_nocwd_utimensat");
-        symbol(&recvWasi, "recv");
-        symbol(&sendWasi, "send");
-        symbol(&shutdownWasi, "shutdown");
-        symbol(&getsockoptWasi, "getsockopt");
+        if (builtin.os.tag != .wasip3) {
+            symbol(&recvWasi, "recv");
+            symbol(&sendWasi, "send");
+            symbol(&shutdownWasi, "shutdown");
+            symbol(&getsockoptWasi, "getsockopt");
+        }
         symbol(&clockGetresWasi, "clock_getres");
         symbol(&clockGettimeWasi, "__clock_gettime");
         symbol(&clockGettimeWasi, "clock_gettime");
@@ -1360,6 +1362,7 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
 
     if (fds) |fds_ptr| {
         for (fds_ptr[0..nfds]) |*pollfd| {
+            pollfd.revents = 0;
             if (pollfd.fd < 0) continue;
             var created = false;
             if (pollfd.events & POLLRDNORM != 0) {
@@ -1379,18 +1382,44 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
                 created = true;
             }
             if (!created) {
-                setErrno(.NOSYS);
-                return -1;
+                if (builtin.os.tag == .wasip3) {
+                    // POSIX poll with events == 0 reports POLLNVAL, POLLERR, and POLLHUP.
+                    const st = wasi.p3.fdPollErrorStatus(pollfd.fd);
+                    if (!st.valid) {
+                        pollfd.revents |= POLLNVAL;
+                    } else {
+                        if (st.has_err) pollfd.revents |= POLLERR;
+                        if (st.has_hup) pollfd.revents |= POLLHUP;
+                    }
+                } else {
+                    setErrno(.NOSYS);
+                    return -1;
+                }
+            }
+        }
+    }
+
+    // Check if any events == 0 fd already produced POLLNVAL on wasip3.
+    var effective_timeout = timeout;
+    if (builtin.os.tag == .wasip3) {
+        if (fds) |fds_ptr| {
+            var nval_count: c_int = 0;
+            for (fds_ptr[0..nfds]) |*pollfd| {
+                if (pollfd.revents != 0) nval_count += 1;
+            }
+            if (nval_count > 0) {
+                if (nsubs == 0) return nval_count;
+                effective_timeout = 0;
             }
         }
     }
 
     // Create timeout subscription if applicable.
-    if (timeout >= 0) {
+    if (effective_timeout >= 0) {
         subs[nsubs] = std.mem.zeroes(wasi.subscription_t);
         subs[nsubs].u.tag = .CLOCK;
         subs[nsubs].u.u.clock.id = .REALTIME;
-        subs[nsubs].u.u.clock.timeout = @as(wasi.timestamp_t, @intCast(timeout)) * 1_000_000;
+        subs[nsubs].u.u.clock.timeout = @as(wasi.timestamp_t, @intCast(effective_timeout)) * 1_000_000;
         nsubs += 1;
     }
 
@@ -1419,9 +1448,11 @@ fn pollWasiP1(fds: ?[*]PollFd, nfds: usize, timeout: c_int) c_int {
         },
     }
 
-    // Clear revents.
+    // Clear revents for polled fds (preserve POLLNVAL set above for events == 0).
     if (fds) |fds_ptr| {
-        for (fds_ptr[0..nfds]) |*pollfd| pollfd.revents = 0;
+        for (fds_ptr[0..nfds]) |*pollfd| {
+            if (pollfd.events & (POLLRDNORM | POLLWRNORM) != 0) pollfd.revents = 0;
+        }
     }
 
     // Set revents from events.
@@ -1465,7 +1496,7 @@ fn pselectWasi(
     nfds: c_int,
     readfds: ?*FdSet,
     writefds: ?*FdSet,
-    errorfds: ?*const FdSet,
+    errorfds: ?*FdSet,
     timeout: ?*const Timespec,
     _: ?*const u8, // sigset_t, unused on WASI
 ) callconv(.c) c_int {
@@ -1474,18 +1505,31 @@ fn pselectWasi(
         return -1;
     }
 
-    if (errorfds) |ef| {
-        if (ef.__nfds > 0) {
-            setErrno(.NOSYS);
-            return -1;
+    if (builtin.os.tag != .wasip3) {
+        if (errorfds) |ef| {
+            if (ef.__nfds > 0) {
+                setErrno(.NOSYS);
+                return -1;
+            }
         }
     }
 
     // Use empty sets for null pointers.
     var empty1 = std.mem.zeroes(FdSet);
     var empty2 = std.mem.zeroes(FdSet);
+    var empty3 = std.mem.zeroes(FdSet);
     const rds = readfds orelse &empty1;
     const wrs = writefds orelse &empty2;
+    const ers = errorfds orelse &empty3;
+
+    if (builtin.os.tag == .wasip3) {
+        for (ers.__fds[0..ers.__nfds]) |fd| {
+            if (fd < nfds and !std.os.wasi.p3.fdPollErrorStatus(fd).valid) {
+                setErrno(.BADF);
+                return -1;
+            }
+        }
+    }
 
     const poll_nfds_max = rds.__nfds + wrs.__nfds;
     const poll_fds_mem: ?[*]align(@alignOf(PollFd)) u8 = if (poll_nfds_max > 0)
@@ -1506,6 +1550,7 @@ fn pselectWasi(
             poll_nfds += 1;
         }
     }
+    const wr_start = poll_nfds;
     for (wrs.__fds[0..wrs.__nfds]) |fd| {
         if (fd < nfds) {
             poll_fds[poll_nfds] = PollFd{ .fd = fd, .events = POLLWRNORM, .revents = 0 };
@@ -1520,9 +1565,13 @@ fn pselectWasi(
             return -1;
         }
         if (ts.tv_sec < 0) {
+            if (builtin.os.tag == .wasip3) {
+                setErrno(.INVAL);
+                return -1;
+            }
             poll_timeout = 0;
         } else {
-            // Convert to milliseconds with clamping.
+            // Convert to milliseconds with clamping (rounding positive sub-ms timeouts up on wasip3).
             const sec: u64 = @intCast(ts.tv_sec);
             const mul_result = @mulWithOverflow(sec, NSEC_PER_SEC);
             if (mul_result[1] != 0) {
@@ -1532,7 +1581,11 @@ fn pselectWasi(
                 if (add_result[1] != 0) {
                     poll_timeout = std.math.maxInt(c_int);
                 } else {
-                    const ms = add_result[0] / 1_000_000;
+                    const total_ns = add_result[0];
+                    const ms = if (builtin.os.tag == .wasip3 and total_ns > 0)
+                        (total_ns +| 999_999) / 1_000_000
+                    else
+                        total_ns / 1_000_000;
                     poll_timeout = if (ms > @as(u64, @intCast(std.math.maxInt(c_int))))
                         std.math.maxInt(c_int)
                     else
@@ -1547,15 +1600,29 @@ fn pselectWasi(
     if (pollWasi(if (poll_nfds > 0) poll_fds else null, poll_nfds, poll_timeout) < 0)
         return -1;
 
+    if (builtin.os.tag == .wasip3) {
+        for (0..poll_nfds) |i| {
+            if (poll_fds[i].revents & POLLNVAL != 0) {
+                setErrno(.BADF);
+                return -1;
+            }
+        }
+    }
+
     // Clear and rebuild fd sets.
     rds.__nfds = 0;
     wrs.__nfds = 0;
-    for (0..poll_nfds) |i| {
-        if (poll_fds[i].revents & POLLRDNORM != 0) {
+    if (builtin.os.tag == .wasip3) ers.__nfds = 0;
+    for (0..wr_start) |i| {
+        const mask = if (builtin.os.tag == .wasip3) (POLLRDNORM | POLLHUP | POLLERR) else POLLRDNORM;
+        if (poll_fds[i].revents & mask != 0) {
             rds.__fds[rds.__nfds] = poll_fds[i].fd;
             rds.__nfds += 1;
         }
-        if (poll_fds[i].revents & POLLWRNORM != 0) {
+    }
+    for (wr_start..poll_nfds) |i| {
+        const mask = if (builtin.os.tag == .wasip3) (POLLWRNORM | POLLHUP | POLLERR) else POLLWRNORM;
+        if (poll_fds[i].revents & mask != 0) {
             wrs.__fds[wrs.__nfds] = poll_fds[i].fd;
             wrs.__nfds += 1;
         }
@@ -1568,7 +1635,7 @@ fn selectWasi(
     nfds: c_int,
     readfds: ?*FdSet,
     writefds: ?*FdSet,
-    errorfds: ?*const FdSet,
+    errorfds: ?*FdSet,
     timeout: ?*Timeval,
 ) callconv(.c) c_int {
     if (timeout) |tv| {

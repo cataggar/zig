@@ -2046,8 +2046,10 @@ comptime {
         symbol(&wasilibcDttoifImpl, "__wasilibc_dttoif");
 
         // accept-wasip1.c
-        symbol(&acceptImpl, "accept");
-        symbol(&accept4Impl, "accept4");
+        if (builtin.os.tag != .wasip3) {
+            symbol(&acceptImpl, "accept");
+            symbol(&accept4Impl, "accept4");
+        }
 
         // reallocarray.c
         symbol(&reallocarrayImpl, "__reallocarray");
