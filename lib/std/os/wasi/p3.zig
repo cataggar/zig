@@ -3529,7 +3529,6 @@ test "CoopStartArgs layout and cooperative futex waitlist FIFO dequeue" {
 
     var val_a: u32 = 1;
     var val_b: u32 = 2;
-    try std.testing.expectEqual(FutexWaitResult.again, futexWait(&val_a, 99));
 
     const bucket = &globalState().futex_buckets[futexBucketIndex(@intFromPtr(&val_a))];
     const saved_head = bucket.*;
@@ -3544,7 +3543,10 @@ test "CoopStartArgs layout and cooperative futex waitlist FIFO dequeue" {
     waitlistPushBack(bucket, &n2);
 
     // Waking 1 waiter on val_a must wake n1 (FIFO), leaving n_other and n2 queued.
+    // Guarded to non-wasip3 so single-threaded `p3.zig` unit tests emit zero `🧵`
+    // imports and never pass synthetic thread IDs to `thread.resume-later`.
     if (builtin.os.tag != .wasip3) {
+        try std.testing.expectEqual(FutexWaitResult.again, futexWait(&val_a, 99));
         try std.testing.expectEqual(@as(u32, 1), futexWake(&val_a, 1, false));
         try std.testing.expect(n1.woken);
         try std.testing.expect(!n_other.woken);
