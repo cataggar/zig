@@ -173,11 +173,14 @@ jobs:
         if: steps.filter.outputs.skip != 'true' && matrix.qemu
         run: sudo apt-get update && sudo apt-get install -y qemu-user qemu-user-static
 
-      - name: Install Wasmtime
+      - name: Install Wasmtime via ghr
         if: steps.filter.outputs.skip != 'true' && matrix.wasmtime
-        run: |
-          curl -sSfL https://wasmtime.dev/install.sh | bash
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
+        uses: cataggar/ghr/actions/install@v0.10.5
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tools: |
+            bytecodealliance/wasmtime@v52.0.0
 
       - name: Clone libc-test
         if: steps.filter.outputs.skip != 'true'
