@@ -108,6 +108,13 @@ class PackageWazigBundleTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 package_wazig_bundle.package_bundle("wazig", prefix, out_dir)
 
+    def test_rejects_retired_wazigl_flavor(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_stage_prefix(root)
+            with self.assertRaisesRegex(ValueError, "Unsupported WASI flavor"):
+                package_wazig_bundle.package_bundle("wazigl", prefix, root / "dist")
+
     def test_ghr_shim_expands_tool_dir_with_spaces(self) -> None:
         ghr_bin = shutil.which("ghr") or "/home/g/.local/bin/ghr"
         if not Path(ghr_bin).is_file():
@@ -116,6 +123,8 @@ class PackageWazigBundleTests(unittest.TestCase):
         ghr_bytes = Path(ghr_bin).read_bytes()
         magic = b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00"
         pos = ghr_bytes.find(magic, 16)
+        if pos <= 0 and sys.platform != "linux":
+            self.skipTest("embedded ELF64 ghr shim test only applies on Linux")
         self.assertGreater(pos, 0, "Expected embedded ELF64 shim inside ghr binary")
         e_shoff, _, _, _, _, e_shentsize, e_shnum, _ = struct.unpack_from("<QIHHHHHH", ghr_bytes, pos + 40)
         shim_bytes = ghr_bytes[pos : pos + e_shoff + e_shentsize * e_shnum]
