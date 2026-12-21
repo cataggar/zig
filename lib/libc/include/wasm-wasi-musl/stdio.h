@@ -168,7 +168,7 @@ int fseeko(FILE *, off_t, int);
 off_t ftello(FILE *);
 int dprintf(int, const char *__restrict, ...);
 int vdprintf(int, const char *__restrict, __isoc_va_list);
-#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT)
+#if defined(__wasilibc_unmodified_upstream) || defined(_REENTRANT) || defined(__wasip3__)
 void flockfile(FILE *);
 int ftrylockfile(FILE *);
 void funlockfile(FILE *);

@@ -377,11 +377,7 @@ comptime {
         symbol(&open_wmemstream_impl, "open_wmemstream");
         symbol(&fopencookie_impl, "fopencookie");
 
-        if (builtin.target.isMuslLibC()) {
-            symbol(&gets, "gets");
-            symbol(&remove_fn, "remove");
-            symbol(&rename_fn, "rename");
-
+        if (builtin.target.isMuslLibC() or builtin.os.tag == .wasip3) {
             // Locking (__lockfile.c, flockfile.c, funlockfile.c, ftrylockfile.c)
             symbol(&flockfile_impl, "flockfile");
             symbol(&ftrylockfile_impl, "ftrylockfile");
@@ -391,6 +387,12 @@ comptime {
             symbol(&do_orphaned_stdio_locks_impl, "__do_orphaned_stdio_locks");
             symbol(&unlist_locked_file_impl, "__unlist_locked_file");
             symbol(&register_locked_file_impl, "__register_locked_file");
+        }
+
+        if (builtin.target.isMuslLibC()) {
+            symbol(&gets, "gets");
+            symbol(&remove_fn, "remove");
+            symbol(&rename_fn, "rename");
         }
 
         if (builtin.target.isWasiLibC()) {
@@ -422,7 +424,9 @@ comptime {
             symbol(&fflush_impl, "fflush");
             symbol(&fflush_impl, "fflush_unlocked");
             symbol(&fclose_impl, "fclose");
-            symbol(&fclose_dummy, "__unlist_locked_file");
+            if (builtin.os.tag != .wasip3) {
+                symbol(&fclose_dummy, "__unlist_locked_file");
+            }
             symbol(&fdopen_impl, "__fdopen");
             symbol(&fdopen_impl, "fdopen");
             symbol(&fopen_impl, "fopen");
@@ -548,13 +552,13 @@ fn putchar_unlocked(c: c_int) callconv(.c) c_int {
 
 /// Implements musl FLOCK(f) macro: ((f)->lock>=0 ? __lockfile((f)) : 0)
 inline fn flock(f: *FILE) c_int {
-    if (builtin.target.isWasiLibC()) return 0;
+    if (builtin.target.isWasiLibC() and builtin.os.tag != .wasip3) return 0;
     return if (f.lock >= 0) lockfile_impl(f) else 0;
 }
 
 /// Implements musl FUNLOCK(f) macro
 inline fn funlock(f: *FILE, need_unlock: c_int) void {
-    if (builtin.target.isWasiLibC()) return;
+    if (builtin.target.isWasiLibC() and builtin.os.tag != .wasip3) return;
     if (need_unlock != 0) unlockfile_impl(f);
 }
 
@@ -3982,9 +3986,22 @@ const PThread = extern struct {
 };
 
 const pthread_self_fn = @extern(*const fn () callconv(.c) *PThread, .{ .name = "pthread_self" });
+const wasip3_lockfile_fn = @extern(*const fn (*c_int) callconv(.c) c_int, .{ .name = "__wasip3_lockfile" });
+const wasip3_unlockfile_fn = @extern(*const fn (*c_int) callconv(.c) void, .{ .name = "__wasip3_unlockfile" });
+const wasip3_current_tid_fn = @extern(*const fn () callconv(.c) c_int, .{ .name = "__wasip3_current_tid" });
+const wasip3_stdio_locks_ptr_fn = @extern(*const fn () callconv(.c) *?*FILE, .{ .name = "__wasip3_stdio_locks_ptr" });
+
+inline fn currentStdioTid() c_int {
+    return if (builtin.os.tag == .wasip3) wasip3_current_tid_fn() else pthread_self_fn().tid;
+}
+
+inline fn currentStdioLocksHead() *?*FILE {
+    return if (builtin.os.tag == .wasip3) wasip3_stdio_locks_ptr_fn() else &pthread_self_fn().stdio_locks;
+}
 
 /// __lockfile.c: int __lockfile(FILE *f)
 fn lockfile_impl(f: *FILE) callconv(.c) c_int {
+    if (builtin.os.tag == .wasip3) return wasip3_lockfile_fn(&f.lock);
     const tid = pthread_self_fn().tid;
     if ((f.lock & ~MAYBE_WAITERS) == tid)
         return 0;
@@ -4002,6 +4019,10 @@ fn lockfile_impl(f: *FILE) callconv(.c) c_int {
 
 /// __lockfile.c: void __unlockfile(FILE *f)
 fn unlockfile_impl(f: *FILE) callconv(.c) void {
+    if (builtin.os.tag == .wasip3) {
+        wasip3_unlockfile_fn(&f.lock);
+        return;
+    }
     if ((@atomicRmw(c_int, &f.lock, .Xchg, 0, .seq_cst) & MAYBE_WAITERS) != 0) {
         futex_wake(&f.lock, 1);
     }
@@ -4011,7 +4032,11 @@ fn unlockfile_impl(f: *FILE) callconv(.c) void {
 fn flockfile_impl(f: *FILE) callconv(.c) void {
     if (ftrylockfile_impl(f) == 0) return;
     _ = lockfile_impl(f);
-    register_locked_file_impl(f, pthread_self_fn());
+    if (builtin.os.tag == .wasip3) {
+        registerLockedFileHead(f, currentStdioLocksHead());
+    } else {
+        register_locked_file_impl(f, pthread_self_fn());
+    }
 }
 
 /// funlockfile.c: void funlockfile(FILE *f)
@@ -4027,7 +4052,7 @@ fn funlockfile_impl(f: *FILE) callconv(.c) void {
 
 /// ftrylockfile.c: void __do_orphaned_stdio_locks(void)
 fn do_orphaned_stdio_locks_impl() callconv(.c) void {
-    var f = pthread_self_fn().stdio_locks;
+    var f = currentStdioLocksHead().*;
     while (f) |file| : (f = file.next_locked) {
         @atomicStore(c_int, &file.lock, MAYBE_WAITERS, .seq_cst);
     }
@@ -4042,26 +4067,30 @@ fn unlist_locked_file_impl(f: *FILE) callconv(.c) void {
         if (f.prev_locked) |prev| {
             prev.next_locked = f.next_locked;
         } else {
-            pthread_self_fn().stdio_locks = f.next_locked;
+            currentStdioLocksHead().* = f.next_locked;
         }
     }
 }
 
-/// ftrylockfile.c: void __register_locked_file(FILE *f, pthread_t self)
-fn register_locked_file_impl(f: *FILE, self: *PThread) callconv(.c) void {
+fn registerLockedFileHead(f: *FILE, head: *?*FILE) void {
     f.lockcount = 1;
     f.prev_locked = null;
-    f.next_locked = self.stdio_locks;
+    f.next_locked = head.*;
     if (f.next_locked) |next| {
         next.prev_locked = f;
     }
-    self.stdio_locks = f;
+    head.* = f;
+}
+
+/// ftrylockfile.c: void __register_locked_file(FILE *f, pthread_t self)
+fn register_locked_file_impl(f: *FILE, self: *PThread) callconv(.c) void {
+    const head = if (builtin.os.tag == .wasip3) currentStdioLocksHead() else &self.stdio_locks;
+    registerLockedFileHead(f, head);
 }
 
 /// ftrylockfile.c: int ftrylockfile(FILE *f)
 fn ftrylockfile_impl(f: *FILE) callconv(.c) c_int {
-    const self = pthread_self_fn();
-    const tid = self.tid;
+    const tid = currentStdioTid();
     var owner = f.lock;
     if ((owner & ~MAYBE_WAITERS) == tid) {
         if (f.lockcount == std.math.maxInt(c_long))
@@ -4075,7 +4104,11 @@ fn ftrylockfile_impl(f: *FILE) callconv(.c) c_int {
     }
     if (owner != 0 or @cmpxchgStrong(c_int, &f.lock, 0, tid, .seq_cst, .seq_cst) != null)
         return -1;
-    register_locked_file_impl(f, self);
+    if (builtin.os.tag == .wasip3) {
+        registerLockedFileHead(f, currentStdioLocksHead());
+    } else {
+        register_locked_file_impl(f, pthread_self_fn());
+    }
     return 0;
 }
 
@@ -4241,7 +4274,10 @@ fn fmemopen_impl(user_buf: ?[*]u8, size: usize, mode: [*:0]const u8) callconv(.c
     mf.f.seek_fn = &mseek_impl;
     mf.f.close_fn = &mclose_impl;
 
-    if (builtin.target.isWasiLibC() or libc_ptr.threaded == 0) mf.f.lock = -1;
+    if (builtin.os.tag == .wasip3)
+        mf.f.lock = 0
+    else if (builtin.target.isWasiLibC() or libc_ptr.threaded == 0)
+        mf.f.lock = -1;
 
     return ofl_add_fn(&mf.f);
 }
@@ -4346,7 +4382,10 @@ fn open_memstream_impl(bufp: *?[*]u8, sizep: *usize) callconv(.c) ?*FILE {
     ms.f.close_fn = &ms_close_impl;
     ms.f.mode = -1;
 
-    if (builtin.target.isWasiLibC() or libc_ptr.threaded == 0) ms.f.lock = -1;
+    if (builtin.os.tag == .wasip3)
+        ms.f.lock = 0
+    else if (builtin.target.isWasiLibC() or libc_ptr.threaded == 0)
+        ms.f.lock = -1;
 
     return ofl_add_fn(&ms.f);
 }
@@ -4458,7 +4497,10 @@ fn open_wmemstream_impl(bufp: *?[*]wchar_t, sizep: *usize) callconv(.c) ?*FILE {
     wms.f.seek_fn = &wms_seek_impl;
     wms.f.close_fn = &wms_close_impl;
 
-    if (builtin.target.isWasiLibC() or libc_ptr.threaded == 0) wms.f.lock = -1;
+    if (builtin.os.tag == .wasip3)
+        wms.f.lock = 0
+    else if (builtin.target.isWasiLibC() or libc_ptr.threaded == 0)
+        wms.f.lock = -1;
 
     _ = fwide_fn(&wms.f, 1);
 
@@ -5376,11 +5418,20 @@ fn floatscan_impl(f: *FILE, prec: c_int, pok: c_int) callconv(.c) c_longdouble {
 
 var ofl_head: ?*FILE = null;
 
+var ofl_lock_word: c_int = 0;
+
 fn ofl_lock_impl() callconv(.c) *?*FILE {
+    if (builtin.os.tag == .wasip3) {
+        _ = wasip3_lockfile_fn(&ofl_lock_word);
+    }
     return &ofl_head;
 }
 
-fn ofl_unlock_impl() callconv(.c) void {}
+fn ofl_unlock_impl() callconv(.c) void {
+    if (builtin.os.tag == .wasip3) {
+        wasip3_unlockfile_fn(&ofl_lock_word);
+    }
+}
 
 fn ofl_add_impl(f: *FILE) callconv(.c) ?*FILE {
     const head = ofl_lock_impl();
@@ -5412,7 +5463,7 @@ var __stdin_FILE: FILE = .{
     .pipe_pid = 0,
     .lockcount = 0,
     .mode = 0,
-    .lock = -1,
+    .lock = if (builtin.os.tag == .wasip3) 0 else -1,
     .lbf = EOF,
     .cookie = null,
     .off = 0,
@@ -5448,7 +5499,7 @@ var __stdout_FILE: FILE = .{
     .pipe_pid = 0,
     .lockcount = 0,
     .mode = 0,
-    .lock = -1,
+    .lock = if (builtin.os.tag == .wasip3) 0 else -1,
     .lbf = '\n',
     .cookie = null,
     .off = 0,
@@ -5484,7 +5535,7 @@ var __stderr_FILE: FILE = .{
     .pipe_pid = 0,
     .lockcount = 0,
     .mode = 0,
-    .lock = -1,
+    .lock = if (builtin.os.tag == .wasip3) 0 else -1,
     .lbf = -1,
     .cookie = null,
     .off = 0,
@@ -5606,7 +5657,7 @@ fn fdopen_impl(fd: c_int, mode: [*:0]const u8) callconv(.c) ?*FILE {
     f.write_fn = &stdio_write_impl;
     f.seek_fn = &stdio_seek_impl;
     f.close_fn = &stdio_close_impl;
-    f.lock = -1;
+    f.lock = if (builtin.os.tag == .wasip3) 0 else -1;
     return ofl_add_fn(f);
 }
 

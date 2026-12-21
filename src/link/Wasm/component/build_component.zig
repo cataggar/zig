@@ -4,6 +4,7 @@
 //! Vendored from `cataggar/wabt` (`src/tools/component_new.zig`, Apache-2.0).
 
 const std = @import("std");
+const core_module = @import("Module.zig");
 const core_types = @import("core_types.zig");
 const ctypes = @import("types.zig");
 const writer = @import("writer.zig");
@@ -857,21 +858,226 @@ const async_intrinsic_prefixes = [_][]const u8{
     "[subtask]",
     "[context]",
     "[yield]",
+    "[thread]",
 };
 
 fn isAsyncIntrinsicModule(module: []const u8) bool {
+    if (std.mem.eql(u8, module, "$root")) return true;
     for (async_intrinsic_prefixes) |p| {
         if (std.mem.startsWith(u8, module, p)) return true;
     }
     return false;
 }
 
+/// Cooperative threading (🧵, WASI 0.3.3) intrinsic kind, shared across
+/// wabt's `[thread]` prefix convention and upstream wit-component's `$root`
+/// (`[thread-*]`) convention.
+const ThreadIntrinsic = enum {
+    index,
+    new_indirect,
+    resume_later,
+    suspend_,
+    yield,
+    suspend_then_resume,
+    yield_then_resume,
+    suspend_then_promote,
+    yield_then_promote,
+
+    fn toDirectCanon(self: ThreadIntrinsic) ?ctypes.Canon {
+        return switch (self) {
+            .index => .thread_index,
+            .new_indirect => null, // requires post-instantiation __indirect_function_table alias
+            .resume_later => .thread_resume_later,
+            .suspend_ => .thread_suspend,
+            .yield => .{ .thread_yield = false },
+            .suspend_then_resume => .thread_suspend_then_resume,
+            .yield_then_resume => .thread_yield_then_resume,
+            .suspend_then_promote => .thread_suspend_then_promote,
+            .yield_then_promote => .thread_yield_then_promote,
+        };
+    }
+
+    fn matchesDirectSig(self: ThreadIntrinsic, sig: ?core_imports.FuncSig) bool {
+        const none = [_]wabt.types.ValType{};
+        const one_i32 = [_]wabt.types.ValType{.i32};
+        return switch (self) {
+            .index, .suspend_, .yield => sigEquals(sig, &none, &one_i32),
+            .resume_later => sigEquals(sig, &one_i32, &none),
+            .suspend_then_resume,
+            .yield_then_resume,
+            .suspend_then_promote,
+            .yield_then_promote,
+            => sigEquals(sig, &one_i32, &one_i32),
+            .new_indirect => false,
+        };
+    }
+};
+
+fn parseThreadField(field: []const u8, is_root: bool) ?ThreadIntrinsic {
+    if (is_root) {
+        if (std.mem.eql(u8, field, "[thread-index]")) return .index;
+        if (std.mem.eql(u8, field, "[thread-new-indirect-v0]")) return .new_indirect;
+        if (std.mem.eql(u8, field, "[thread-resume-later]")) return .resume_later;
+        if (std.mem.eql(u8, field, "[thread-suspend]")) return .suspend_;
+        if (std.mem.eql(u8, field, "[thread-yield]")) return .yield;
+        if (std.mem.eql(u8, field, "[thread-suspend-then-resume]")) return .suspend_then_resume;
+        if (std.mem.eql(u8, field, "[thread-yield-then-resume]")) return .yield_then_resume;
+        if (std.mem.eql(u8, field, "[thread-suspend-then-promote]")) return .suspend_then_promote;
+        if (std.mem.eql(u8, field, "[thread-yield-then-promote]")) return .yield_then_promote;
+        return null;
+    }
+    if (std.mem.eql(u8, field, "index")) return .index;
+    if (std.mem.eql(u8, field, "new-indirect")) return .new_indirect;
+    if (std.mem.eql(u8, field, "resume-later")) return .resume_later;
+    if (std.mem.eql(u8, field, "suspend")) return .suspend_;
+    if (std.mem.eql(u8, field, "yield")) return .yield;
+    if (std.mem.eql(u8, field, "suspend-then-resume")) return .suspend_then_resume;
+    if (std.mem.eql(u8, field, "yield-then-resume")) return .yield_then_resume;
+    if (std.mem.eql(u8, field, "suspend-then-promote")) return .suspend_then_promote;
+    if (std.mem.eql(u8, field, "yield-then-promote")) return .yield_then_promote;
+    return null;
+}
+
+fn sigEquals(
+    sig: ?core_imports.FuncSig,
+    expected_params: []const wabt.types.ValType,
+    expected_results: []const wabt.types.ValType,
+) bool {
+    const s = sig orelse return false;
+    return std.mem.eql(wabt.types.ValType, s.params, expected_params) and
+        std.mem.eql(wabt.types.ValType, s.results, expected_results);
+}
+
+/// Parse additional no-memory upstream wit-component `$root` intrinsics and
+/// verify their declared core import signatures match the canonical ABI.
+fn parseRootNoMemCanon(field: []const u8, sig: ?core_imports.FuncSig) ?ctypes.Canon {
+    const none = [_]wabt.types.ValType{};
+    const one_i32 = [_]wabt.types.ValType{.i32};
+    const two_i32 = [_]wabt.types.ValType{ .i32, .i32 };
+    if (std.mem.eql(u8, field, "[backpressure-inc]"))
+        return if (sigEquals(sig, &none, &none)) .backpressure_inc else null;
+    if (std.mem.eql(u8, field, "[backpressure-dec]"))
+        return if (sigEquals(sig, &none, &none)) .backpressure_dec else null;
+    if (std.mem.eql(u8, field, "[task-cancel]"))
+        return if (sigEquals(sig, &none, &none)) .task_cancel else null;
+    if (std.mem.eql(u8, field, "[subtask-drop]"))
+        return if (sigEquals(sig, &one_i32, &none)) .subtask_drop else null;
+    if (std.mem.eql(u8, field, "[subtask-cancel]"))
+        return if (sigEquals(sig, &one_i32, &one_i32)) .{ .subtask_cancel = false } else null;
+    if (std.mem.eql(u8, field, "[subtask-cancel-async]"))
+        return if (sigEquals(sig, &one_i32, &one_i32)) .{ .subtask_cancel = true } else null;
+    if (std.mem.eql(u8, field, "[waitable-set-new]"))
+        return if (sigEquals(sig, &none, &one_i32)) .waitable_set_new else null;
+    if (std.mem.eql(u8, field, "[waitable-set-drop]"))
+        return if (sigEquals(sig, &one_i32, &none)) .waitable_set_drop else null;
+    if (std.mem.eql(u8, field, "[waitable-join]"))
+        return if (sigEquals(sig, &two_i32, &none)) .waitable_join else null;
+    if (std.mem.eql(u8, field, "[error-context-drop]"))
+        return if (sigEquals(sig, &one_i32, &none)) .error_context_drop else null;
+    return null;
+}
+
+const RootUnitFutureNoMem = enum {
+    new,
+    drop_readable,
+    drop_writable,
+    cancel_read,
+    cancel_write,
+
+    fn toCanon(self: RootUnitFutureNoMem, unit_future_ty_idx: u32) ctypes.Canon {
+        return switch (self) {
+            .new => .{ .future_new = unit_future_ty_idx },
+            .drop_readable => .{ .future_drop_readable = unit_future_ty_idx },
+            .drop_writable => .{ .future_drop_writable = unit_future_ty_idx },
+            .cancel_read => .{ .future_cancel_read = .{ .type_idx = unit_future_ty_idx, .is_async = false } },
+            .cancel_write => .{ .future_cancel_write = .{ .type_idx = unit_future_ty_idx, .is_async = false } },
+        };
+    }
+};
+
+fn parseRootUnitFutureNoMem(field: []const u8, sig: ?core_imports.FuncSig) ?RootUnitFutureNoMem {
+    const none = [_]wabt.types.ValType{};
+    const one_i32 = [_]wabt.types.ValType{.i32};
+    const one_i64 = [_]wabt.types.ValType{.i64};
+    if (std.mem.eql(u8, field, "[future-new-unit]"))
+        return if (sigEquals(sig, &none, &one_i64)) .new else null;
+    if (std.mem.eql(u8, field, "[future-drop-readable-unit]"))
+        return if (sigEquals(sig, &one_i32, &none)) .drop_readable else null;
+    if (std.mem.eql(u8, field, "[future-drop-writable-unit]"))
+        return if (sigEquals(sig, &one_i32, &none)) .drop_writable else null;
+    if (std.mem.eql(u8, field, "[future-cancel-read-unit]"))
+        return if (sigEquals(sig, &one_i32, &one_i32)) .cancel_read else null;
+    if (std.mem.eql(u8, field, "[future-cancel-write-unit]"))
+        return if (sigEquals(sig, &one_i32, &one_i32)) .cancel_write else null;
+    return null;
+}
+
+const RootMemOp = enum {
+    none,
+    thread_new_indirect,
+    waitable_set_wait,
+    waitable_set_poll,
+    future_read_unit,
+    future_write_unit,
+};
+
+fn parseRootMemOp(field: []const u8) ?RootMemOp {
+    if (std.mem.eql(u8, field, "[waitable-set-wait]")) return .waitable_set_wait;
+    if (std.mem.eql(u8, field, "[waitable-set-poll]")) return .waitable_set_poll;
+    if (std.mem.eql(u8, field, "[async-lower][future-read-unit]")) return .future_read_unit;
+    if (std.mem.eql(u8, field, "[async-lower][future-write-unit]")) return .future_write_unit;
+    return null;
+}
+
+fn toContextCoreValType(vt: wabt.types.ValType) ?ctypes.CoreValType {
+    return switch (vt) {
+        .i32 => .i32,
+        .i64 => .i64,
+        else => null,
+    };
+}
+
+/// Validate a context.get / context.set core import signature against `(is_set, ty)`.
+fn contextSigMatches(is_set: bool, ty: ctypes.CoreValType, s: core_imports.FuncSig) bool {
+    if (is_set) {
+        if (s.params.len != 1 or s.results.len != 0) return false;
+        return toContextCoreValType(s.params[0]) == ty;
+    }
+    if (s.params.len != 0 or s.results.len != 1) return false;
+    return toContextCoreValType(s.results[0]) == ty;
+}
+
+/// Parse upstream wit-component `$root` context intrinsic names:
+/// `[context-get-<N>]` and `[context-set-<N>]` where `N < 2` and the declared
+/// core import signature is `() -> i32|i64` (get) or `(i32|i64) -> ()` (set).
+fn parseRootContextField(field: []const u8, sig: ?core_imports.FuncSig) ?ContextField {
+    const is_set = std.mem.startsWith(u8, field, "[context-set-");
+    const is_get = std.mem.startsWith(u8, field, "[context-get-");
+    if (!is_set and !is_get) return null;
+    if (!std.mem.endsWith(u8, field, "]")) return null;
+    const prefix_len: usize = "[context-get-".len;
+    if (field.len <= prefix_len + 1) return null;
+    const slot_str = field[prefix_len .. field.len - 1];
+    const slot = std.fmt.parseInt(u32, slot_str, 10) catch return null;
+    if (slot >= 2) return null;
+    const s = sig orelse return null;
+    const ty: ctypes.CoreValType = if (is_set) blk: {
+        if (s.params.len != 1 or s.results.len != 0) return null;
+        break :blk toContextCoreValType(s.params[0]) orelse return null;
+    } else blk: {
+        if (s.params.len != 0 or s.results.len != 1) return null;
+        break :blk toContextCoreValType(s.results[0]) orelse return null;
+    };
+    return .{ .is_set = is_set, .ty = ty, .slot = slot };
+}
+
 /// Parsed `[context]` intrinsic field, formatted `<op>-<ty>-<slot>`
-/// (e.g. `get-i32-0`, `set-i64-3`). `is_set` selects `context.set` over
-/// `context.get`; `ty` is the slot's core valtype and `slot` its index.
+/// (e.g. `get-i32-0`, `set-i32-1`). `is_set` selects `context.set` over
+/// `context.get`; `ty` is the slot's core valtype (`i32`/`i64`) and `slot`
+/// its index (`0` or `1`).
 const ContextField = struct { is_set: bool, ty: ctypes.CoreValType, slot: u32 };
 
-fn parseContextField(field: []const u8) ?ContextField {
+fn parseContextField(field: []const u8, sig: ?core_imports.FuncSig) ?ContextField {
     const is_set = std.mem.startsWith(u8, field, "set-");
     const is_get = std.mem.startsWith(u8, field, "get-");
     if (!is_set and !is_get) return null;
@@ -882,14 +1088,26 @@ fn parseContextField(field: []const u8) ?ContextField {
         .i32
     else if (std.mem.eql(u8, ty_str, "i64"))
         .i64
-    else if (std.mem.eql(u8, ty_str, "f32"))
-        .f32
-    else if (std.mem.eql(u8, ty_str, "f64"))
-        .f64
     else
         return null;
     const slot = std.fmt.parseInt(u32, rest[dash + 1 ..], 10) catch return null;
+    if (slot >= 2) return null;
+    if (sig) |s| {
+        if (!contextSigMatches(is_set, ty, s)) return null;
+    }
     return .{ .is_set = is_set, .ty = ty, .slot = slot };
+}
+
+fn findIndirectFunctionTable(module: *const core_module.Module) ?*const core_module.Table {
+    for (module.exports.items) |ex| {
+        if (ex.kind != .table) continue;
+        if (!std.mem.eql(u8, ex.name, "__indirect_function_table")) continue;
+        if (ex.var_ != .index) return null;
+        const idx = ex.var_.index;
+        if (idx >= module.tables.items.len) return null;
+        return &module.tables.items[idx];
+    }
+    return null;
 }
 
 /// Decoded `[stream]`/`[future]` cancel intrinsic field. `is_write` selects
@@ -1139,11 +1357,15 @@ fn coreNeedsAsyncMemOpShim(ar: std.mem.Allocator, core_bytes: []const u8) bool {
             if (std.mem.startsWith(u8, im.module_name, "[stream]") and
                 (std.mem.eql(u8, im.field_name, "read") or
                     std.mem.eql(u8, im.field_name, "write") or
+                    std.mem.eql(u8, im.field_name, "read-async") or
+                    std.mem.eql(u8, im.field_name, "write-async") or
                     std.mem.indexOfScalar(u8, im.module_name, '#') != null))
                 return true;
             if (std.mem.startsWith(u8, im.module_name, "[future]") and
                 (std.mem.eql(u8, im.field_name, "read") or
                     std.mem.eql(u8, im.field_name, "write") or
+                    std.mem.eql(u8, im.field_name, "read-async") or
+                    std.mem.eql(u8, im.field_name, "write-async") or
                     std.mem.indexOfScalar(u8, im.module_name, '#') != null))
                 return true;
             if (std.mem.startsWith(u8, im.module_name, "[waitable-set]") and
@@ -1151,6 +1373,13 @@ fn coreNeedsAsyncMemOpShim(ar: std.mem.Allocator, core_bytes: []const u8) bool {
                 return true;
             if (std.mem.eql(u8, im.module_name, "[error-context]") and
                 (std.mem.eql(u8, im.field_name, "new") or std.mem.eql(u8, im.field_name, "debug-message")))
+                return true;
+            if (std.mem.startsWith(u8, im.module_name, "[thread]") and
+                parseThreadField(im.field_name, false) == .new_indirect)
+                return true;
+            if (std.mem.eql(u8, im.module_name, "$root") and
+                (parseThreadField(im.field_name, true) == .new_indirect or
+                    parseRootMemOp(im.field_name) != null))
                 return true;
         }
     } else |_| {}
@@ -1679,9 +1908,13 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         // Group intrinsic imports by synthetic module (preserving first-
         // seen order); a module like `[stream]stream<u8>` carries several
         // fields (`new`, `drop-writable`, …) that share one bundle.
+        const FastAsyncField = struct {
+            name: []const u8,
+            sig: ?core_imports.FuncSig = null,
+        };
         const ModuleGroup = struct {
             module: []const u8,
-            fields: std.ArrayList([]const u8),
+            fields: std.ArrayList(FastAsyncField),
         };
         var groups = std.ArrayList(ModuleGroup).empty;
         if (core_imports.extract(ar, stripped_core)) |oi| {
@@ -1701,7 +1934,17 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     try groups.append(ar, .{ .module = try ar.dupe(u8, im.module_name), .fields = .empty });
                     gi = groups.items.len - 1;
                 }
-                try groups.items[gi.?].fields.append(ar, try ar.dupe(u8, im.field_name));
+                var dup_sig: ?core_imports.FuncSig = null;
+                if (im.sig) |s| {
+                    dup_sig = .{
+                        .params = try ar.dupe(wabt.types.ValType, s.params),
+                        .results = try ar.dupe(wabt.types.ValType, s.results),
+                    };
+                }
+                try groups.items[gi.?].fields.append(ar, .{
+                    .name = try ar.dupe(u8, im.field_name),
+                    .sig = dup_sig,
+                });
             }
         } else |_| {}
 
@@ -1710,6 +1953,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
         var stream_type_idx = std.StringHashMapUnmanaged(u32).empty;
         // `future<T>` spec → component `(future T)` type idx (same sharing).
         var future_type_idx = std.StringHashMapUnmanaged(u32).empty;
+        var fast_unit_future_ty_idx: ?u32 = null;
+        var fast_context_ty: ?ctypes.CoreValType = null;
 
         for (groups.items) |grp| {
             var bundle_exports = std.ArrayList(ctypes.CoreInlineExport).empty;
@@ -1719,7 +1964,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
             {
                 const is_export_mod = std.mem.startsWith(u8, grp.module, "[export]");
                 const ctx = AsyncTypeCtx{ .ar = ar, .types = &types, .order = &order, .comp_type_idx = &comp_type_idx };
-                for (grp.fields.items) |field| {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
                     const iface_name: []const u8, const fn_name: []const u8 = if (is_export_mod) blk: {
                         if (!std.mem.startsWith(u8, field, "[task-return]"))
                             return error.UnsupportedAsyncIntrinsic;
@@ -1770,7 +2016,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     try stream_type_idx.put(ar, spec, idx);
                     break :blk idx;
                 };
-                for (grp.fields.items) |field| {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
                     const canon: ctypes.Canon = if (std.mem.eql(u8, field, "new"))
                         .{ .stream_new = ty_idx }
                     else if (std.mem.eql(u8, field, "drop-readable"))
@@ -1801,7 +2048,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     try future_type_idx.put(ar, spec, idx);
                     break :blk idx;
                 };
-                for (grp.fields.items) |field| {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
                     const canon: ctypes.Canon = if (std.mem.eql(u8, field, "new"))
                         .{ .future_new = ty_idx }
                     else if (std.mem.eql(u8, field, "drop-readable"))
@@ -1824,7 +2072,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
             } else if (std.mem.startsWith(u8, grp.module, "[waitable-set]")) {
                 // `new` / `drop` are no-memory; `wait`/`poll` need
                 // `(memory)` opts and so only reach the shim/fixup path.
-                for (grp.fields.items) |field| {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
                     const canon: ctypes.Canon = if (std.mem.eql(u8, field, "new"))
                         .waitable_set_new
                     else if (std.mem.eql(u8, field, "drop"))
@@ -1837,7 +2086,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     core_func_idx += 1;
                 }
             } else if (std.mem.startsWith(u8, grp.module, "[waitable]")) {
-                for (grp.fields.items) |field| {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
                     if (!std.mem.eql(u8, field, "join")) return error.UnsupportedAsyncIntrinsic;
                     try canons.append(ar, .waitable_join);
                     try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
@@ -1845,7 +2095,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     core_func_idx += 1;
                 }
             } else if (std.mem.startsWith(u8, grp.module, "[backpressure]")) {
-                for (grp.fields.items) |field| {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
                     const canon: ctypes.Canon = if (std.mem.eql(u8, field, "inc"))
                         .backpressure_inc
                     else if (std.mem.eql(u8, field, "dec"))
@@ -1858,7 +2109,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     core_func_idx += 1;
                 }
             } else if (std.mem.startsWith(u8, grp.module, "[task]")) {
-                for (grp.fields.items) |field| {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
                     if (!std.mem.eql(u8, field, "cancel")) return error.UnsupportedAsyncIntrinsic;
                     try canons.append(ar, .task_cancel);
                     try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
@@ -1866,7 +2118,8 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     core_func_idx += 1;
                 }
             } else if (std.mem.startsWith(u8, grp.module, "[subtask]")) {
-                for (grp.fields.items) |field| {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
                     const canon: ctypes.Canon = if (std.mem.eql(u8, field, "drop"))
                         .subtask_drop
                     else if (std.mem.eql(u8, field, "cancel"))
@@ -1881,8 +2134,14 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     core_func_idx += 1;
                 }
             } else if (std.mem.startsWith(u8, grp.module, "[context]")) {
-                for (grp.fields.items) |field| {
-                    const cf = parseContextField(field) orelse return error.UnsupportedAsyncIntrinsic;
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
+                    const cf = parseContextField(field, fe.sig) orelse return error.UnsupportedAsyncIntrinsic;
+                    if (fast_context_ty) |prev| {
+                        if (prev != cf.ty) return error.UnsupportedAsyncIntrinsic;
+                    } else {
+                        fast_context_ty = cf.ty;
+                    }
                     const canon: ctypes.Canon = if (cf.is_set)
                         .{ .context_set = .{ .ty = cf.ty, .slot = cf.slot } }
                     else
@@ -1893,11 +2152,55 @@ pub fn buildComponent(alloc: std.mem.Allocator, core_bytes: []const u8) ![]u8 {
                     core_func_idx += 1;
                 }
             } else if (std.mem.startsWith(u8, grp.module, "[yield]")) {
-                for (grp.fields.items) |field| {
-                    const canon: ctypes.Canon = if (std.mem.eql(u8, field, "yield"))
-                        .{ .thread_yield = false }
-                    else if (std.mem.eql(u8, field, "yield-cancellable"))
-                        .{ .thread_yield = true }
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
+                    // Component Model #716 removed `cancellable` from `thread.yield`.
+                    if (!std.mem.eql(u8, field, "yield")) return error.UnsupportedAsyncIntrinsic;
+                    const canon: ctypes.Canon = .{ .thread_yield = false };
+                    try canons.append(ar, canon);
+                    try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
+                    try bundle_exports.append(ar, .{ .name = field, .sort_idx = .{ .sort = .func, .idx = core_func_idx } });
+                    core_func_idx += 1;
+                }
+            } else if (std.mem.startsWith(u8, grp.module, "[thread]")) {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
+                    const ti = parseThreadField(field, false) orelse return error.UnsupportedAsyncIntrinsic;
+                    if (!ti.matchesDirectSig(fe.sig)) return error.UnsupportedAsyncIntrinsic;
+                    const canon = ti.toDirectCanon() orelse return error.UnsupportedAsyncIntrinsic;
+                    try canons.append(ar, canon);
+                    try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
+                    try bundle_exports.append(ar, .{ .name = field, .sort_idx = .{ .sort = .func, .idx = core_func_idx } });
+                    core_func_idx += 1;
+                }
+            } else if (std.mem.eql(u8, grp.module, "$root")) {
+                for (grp.fields.items) |fe| {
+                    const field = fe.name;
+                    const canon: ctypes.Canon = if (parseThreadField(field, true)) |ti| blk: {
+                        if (!ti.matchesDirectSig(fe.sig)) return error.UnsupportedAsyncIntrinsic;
+                        break :blk ti.toDirectCanon() orelse return error.UnsupportedAsyncIntrinsic;
+                    } else if (parseRootContextField(field, fe.sig)) |cf| blk: {
+                        if (fast_context_ty) |prev| {
+                            if (prev != cf.ty) return error.UnsupportedAsyncIntrinsic;
+                        } else {
+                            fast_context_ty = cf.ty;
+                        }
+                        break :blk if (cf.is_set)
+                            ctypes.Canon{ .context_set = .{ .ty = cf.ty, .slot = cf.slot } }
+                        else
+                            ctypes.Canon{ .context_get = .{ .ty = cf.ty, .slot = cf.slot } };
+                    } else if (parseRootUnitFutureNoMem(field, fe.sig)) |uf| blk: {
+                        const ty_idx = fast_unit_future_ty_idx orelse ty_blk: {
+                            try types.append(ar, .{ .future = .{ .element = null } });
+                            try Section.appendType(&order, ar, types.items.len);
+                            const idx = comp_type_idx;
+                            comp_type_idx += 1;
+                            fast_unit_future_ty_idx = idx;
+                            break :ty_blk idx;
+                        };
+                        break :blk uf.toCanon(ty_idx);
+                    } else if (parseRootNoMemCanon(field, fe.sig)) |dc|
+                        dc
                     else
                         return error.UnsupportedAsyncIntrinsic;
                     try canons.append(ar, canon);
@@ -2410,8 +2713,6 @@ fn buildComponentShimFixup(
     const wtypes = wabt.types;
 
     const core_exports = try probeCoreExports(stripped_core);
-    const memory_export_name = core_exports.memory_name orelse return error.MissingCoreExportMemory;
-    const realloc_export_name = core_exports.realloc_name orelse return error.MissingCabiRealloc;
 
     // The shim/fixup path lifts top-level world func exports whose
     // signature consists of simple inline scalars (matching the fast
@@ -2571,8 +2872,22 @@ fn buildComponentShimFixup(
         satisfy_core_idx: u32 = 0,
         export_ref: []const u8 = "",
         results: ctypes.FuncType.ResultList = .none,
+        /// For `thread.new-indirect`, the core valtype of the start function's
+        /// closure parameter (i32 by default, or i64 under memory64).
+        thread_closure_ty: ctypes.CoreValType = .i32,
+        /// For `[context]` or `$root` `[context-get/set-N]`, the parsed slot/type.
+        context_field: ?ContextField = null,
+        /// For non-thread `$root` no-mem intrinsics (`[backpressure-inc]`, etc.).
+        direct_canon: ?ctypes.Canon = null,
+        /// For `$root` unit-future no-mem intrinsics (`[future-new-unit]`, etc.).
+        root_unit_future_nomem: ?RootUnitFutureNoMem = null,
+        /// For `$root` / `[thread]` mem-op intrinsics (`thread.new-indirect`,
+        /// `[waitable-set-wait]`, `[async-lower][future-read-unit]`, etc.).
+        root_mem_op: RootMemOp = .none,
+        /// Resolved `core_types` index for `thread.new-indirect`'s start func type.
+        thread_start_type_idx: u32 = 0,
     };
-    const AsyncFamily = enum { task_return, stream, future, error_context, waitable_set, waitable, backpressure, task, subtask, context, yield };
+    const AsyncFamily = enum { task_return, stream, future, error_context, waitable_set, waitable, backpressure, task, subtask, context, yield, thread, root };
     const AsyncGroup = struct {
         module: []const u8,
         family: AsyncFamily,
@@ -2668,7 +2983,8 @@ fn buildComponentShimFixup(
                 const re = (try resolveElemSpec(ar, decoded.externs, module["[stream]".len..])) orelse
                     return error.UnsupportedAsyncIntrinsic;
                 for (fsrc, 0..) |f, k| {
-                    const mem_op = std.mem.eql(u8, f, "read") or std.mem.eql(u8, f, "write");
+                    const mem_op = std.mem.eql(u8, f, "read") or std.mem.eql(u8, f, "write") or
+                        std.mem.eql(u8, f, "read-async") or std.mem.eql(u8, f, "write-async");
                     const no_mem = std.mem.eql(u8, f, "new") or
                         std.mem.eql(u8, f, "drop-readable") or std.mem.eql(u8, f, "drop-writable") or
                         parseStreamCancelField(f) != null;
@@ -2693,7 +3009,8 @@ fn buildComponentShimFixup(
                 const re = (try resolveElemSpec(ar, decoded.externs, module["[future]".len..])) orelse
                     return error.UnsupportedAsyncIntrinsic;
                 for (fsrc, 0..) |f, k| {
-                    const mem_op = std.mem.eql(u8, f, "read") or std.mem.eql(u8, f, "write");
+                    const mem_op = std.mem.eql(u8, f, "read") or std.mem.eql(u8, f, "write") or
+                        std.mem.eql(u8, f, "read-async") or std.mem.eql(u8, f, "write-async");
                     const no_mem = std.mem.eql(u8, f, "new") or
                         std.mem.eql(u8, f, "drop-readable") or std.mem.eql(u8, f, "drop-writable") or
                         parseStreamCancelField(f) != null;
@@ -2815,8 +3132,16 @@ fn buildComponentShimFixup(
                 });
             } else if (std.mem.startsWith(u8, module, "[context]")) {
                 for (fsrc, 0..) |f, k| {
-                    if (parseContextField(f) == null) return error.UnsupportedAsyncIntrinsic;
-                    fields[k] = .{ .name = f, .is_mem_op = false };
+                    var imp_sig: ?core_imports.FuncSig = null;
+                    for (oi.interface.imports) |im2| {
+                        if (im2.kind != .func) continue;
+                        if (!std.mem.eql(u8, im2.module_name, module)) continue;
+                        if (!std.mem.eql(u8, im2.field_name, f)) continue;
+                        imp_sig = im2.sig;
+                        break;
+                    }
+                    const cf = parseContextField(f, imp_sig) orelse return error.UnsupportedAsyncIntrinsic;
+                    fields[k] = .{ .name = f, .is_mem_op = false, .context_field = cf };
                 }
                 try async_group_list.append(ar, .{
                     .module = module,
@@ -2827,14 +3152,79 @@ fn buildComponentShimFixup(
                 });
             } else if (std.mem.startsWith(u8, module, "[yield]")) {
                 for (fsrc, 0..) |f, k| {
-                    if (!std.mem.eql(u8, f, "yield") and
-                        !std.mem.eql(u8, f, "yield-cancellable"))
+                    // Component Model #716 removed `cancellable` from `thread.yield`.
+                    if (!std.mem.eql(u8, f, "yield"))
                         return error.UnsupportedAsyncIntrinsic;
                     fields[k] = .{ .name = f, .is_mem_op = false };
                 }
                 try async_group_list.append(ar, .{
                     .module = module,
                     .family = .yield,
+                    .elem = .u8,
+                    .export_ref = "",
+                    .fields = fields,
+                });
+            } else if (std.mem.startsWith(u8, module, "[thread]") or std.mem.eql(u8, module, "$root")) {
+                const is_root = std.mem.eql(u8, module, "$root");
+                for (fsrc, 0..) |f, k| {
+                    var imp_sig: ?core_imports.FuncSig = null;
+                    for (oi.interface.imports) |im2| {
+                        if (im2.kind != .func) continue;
+                        if (!std.mem.eql(u8, im2.module_name, module)) continue;
+                        if (!std.mem.eql(u8, im2.field_name, f)) continue;
+                        imp_sig = im2.sig;
+                        break;
+                    }
+                    if (parseThreadField(f, is_root)) |ti| {
+                        if (ti == .new_indirect) {
+                            const tbl = findIndirectFunctionTable(&oi.module) orelse return error.MissingIndirectFunctionTable;
+                            if (tbl.type.elem_type != .funcref) return error.UnsupportedAsyncIntrinsic;
+                            const table_addr_ty: wtypes.ValType = if (tbl.is_table64) .i64 else .i32;
+                            const s = imp_sig orelse return error.UnsupportedAsyncIntrinsic;
+                            if (s.params.len != 2 or s.results.len != 1) return error.UnsupportedAsyncIntrinsic;
+                            if (s.params[0] != table_addr_ty or s.results[0] != .i32) return error.UnsupportedAsyncIntrinsic;
+                            const closure_ty = toContextCoreValType(s.params[1]) orelse return error.UnsupportedAsyncIntrinsic;
+                            const params = try ar.dupe(wtypes.ValType, s.params);
+                            const results = try ar.dupe(wtypes.ValType, s.results);
+                            fields[k] = .{
+                                .name = f,
+                                .is_mem_op = true,
+                                .mem_op_slot = @intCast(async_memop_slots.items.len),
+                                .thread_closure_ty = closure_ty,
+                                .root_mem_op = .thread_new_indirect,
+                            };
+                            try async_memop_slots.append(ar, .{ .params = params, .results = results });
+                        } else {
+                            if (!ti.matchesDirectSig(imp_sig)) return error.UnsupportedAsyncIntrinsic;
+                            fields[k] = .{ .name = f, .is_mem_op = false };
+                        }
+                    } else if (is_root) {
+                        if (parseRootMemOp(f)) |rmo| {
+                            if (!sigEquals(imp_sig, &handle_ptr_params, &i32_results))
+                                return error.UnsupportedAsyncIntrinsic;
+                            fields[k] = .{
+                                .name = f,
+                                .is_mem_op = true,
+                                .mem_op_slot = @intCast(async_memop_slots.items.len),
+                                .root_mem_op = rmo,
+                            };
+                            try async_memop_slots.append(ar, .{ .params = &handle_ptr_params, .results = &i32_results });
+                        } else if (parseRootUnitFutureNoMem(f, imp_sig)) |uf| {
+                            fields[k] = .{ .name = f, .is_mem_op = false, .root_unit_future_nomem = uf };
+                        } else if (parseRootContextField(f, imp_sig)) |cf| {
+                            fields[k] = .{ .name = f, .is_mem_op = false, .context_field = cf };
+                        } else if (parseRootNoMemCanon(f, imp_sig)) |dc| {
+                            fields[k] = .{ .name = f, .is_mem_op = false, .direct_canon = dc };
+                        } else {
+                            return error.UnsupportedAsyncIntrinsic;
+                        }
+                    } else {
+                        return error.UnsupportedAsyncIntrinsic;
+                    }
+                }
+                try async_group_list.append(ar, .{
+                    .module = module,
+                    .family = if (is_root) .root else .thread,
                     .elem = .u8,
                     .export_ref = "",
                     .fields = fields,
@@ -2847,6 +3237,77 @@ fn buildComponentShimFixup(
     } else |_| {}
     const async_groups = try async_group_list.toOwnedSlice(ar);
     const async_memop_count: u32 = @intCast(async_memop_slots.items.len);
+
+    // Component Model requires all context.get/set slots in a component to
+    // share one core value width (either all i32 or all i64).
+    {
+        var seen_context_ty: ?ctypes.CoreValType = null;
+        for (async_groups) |grp| {
+            if (grp.family != .context and grp.family != .root) continue;
+            for (grp.fields) |field| {
+                const cf = field.context_field orelse continue;
+                if (seen_context_ty) |prev| {
+                    if (prev != cf.ty) return error.UnsupportedAsyncIntrinsic;
+                } else {
+                    seen_context_ty = cf.ty;
+                }
+            }
+        }
+    }
+
+    // Determine whether any lowered import, async mem-op, or lifted export
+    // actually requires `$main`'s linear `memory` or `cabi_realloc` export.
+    // Pure cooperative-threading modules using `thread.new-indirect` need only
+    // `__indirect_function_table` and must not fail when memory/realloc are absent.
+    var needs_memory = false;
+    var needs_realloc = false;
+    for (wired_by_shape) |wired| for (wired) |w| {
+        if (w.opts.memory) needs_memory = true;
+        if (w.opts.realloc) needs_realloc = true;
+    };
+    for (async_groups) |grp| {
+        for (grp.fields) |field| {
+            if (!field.is_mem_op) continue;
+            switch (grp.family) {
+                .stream, .future => {
+                    needs_memory = true;
+                    const is_read = std.mem.eql(u8, field.name, "read") or
+                        std.mem.eql(u8, field.name, "read-async");
+                    if (is_read and (grp.elem_raw != null or grp.elem == .string))
+                        needs_realloc = true;
+                },
+                .error_context => {
+                    needs_memory = true;
+                    needs_realloc = true;
+                },
+                .waitable_set, .task_return => needs_memory = true,
+                .thread, .root => {
+                    if (field.root_mem_op != .thread_new_indirect) needs_memory = true;
+                },
+                else => {},
+            }
+        }
+    }
+    for (decoded.externs) |ext| {
+        if (!ext.is_export) continue;
+        const lift_res = abi.TypeResolver{
+            .inst_decls = ext.inst_decls,
+            .world_decls = decoded.world_decls,
+        };
+        for (ext.funcs) |fn_ref| {
+            const lo = abi.classifyFuncLift(.{ .func = fn_ref.sig, .resolver = lift_res });
+            if (lo.memory) needs_memory = true;
+            if (lo.realloc) needs_realloc = true;
+        }
+    }
+    const memory_export_name: ?[]const u8 = if (needs_memory)
+        (core_exports.memory_name orelse return error.MissingCoreExportMemory)
+    else
+        null;
+    const realloc_export_name: ?[]const u8 = if (needs_realloc)
+        (core_exports.realloc_name orelse return error.MissingCabiRealloc)
+    else
+        null;
 
     // ── Phase 3: build shim + fixup core wasm bytes. Slots are the
     //    wired imported funcs followed by one trampoline per dtor'd
@@ -2881,6 +3342,7 @@ fn buildComponentShimFixup(
     core_modules[2] = .{ .data = fixup_bytes };
 
     var core_instances = std.ArrayList(ctypes.CoreInstanceExpr).empty;
+    var shim_core_types = std.ArrayList(ctypes.CoreTypeDef).empty;
     var aliases = std.ArrayList(ctypes.Alias).empty;
     var types = std.ArrayList(ctypes.TypeDef).empty;
     var canons = std.ArrayList(ctypes.Canon).empty;
@@ -3484,6 +3946,7 @@ fn buildComponentShimFixup(
     //    canon emitted in Phase 4f.2 and patched in by the fixup.
     //    #280: complex/resource-bearing stream/future elements and
     //    `[task-return]` resource results transcribe via `HandleResolver`.
+    var unit_future_ty_idx: ?u32 = null;
     for (async_groups) |*grp| {
         switch (grp.family) {
             .stream => {
@@ -3738,7 +4201,7 @@ fn buildComponentShimFixup(
             },
             .context => {
                 for (grp.fields) |*field| {
-                    const cf = parseContextField(field.name) orelse return error.UnsupportedAsyncIntrinsic;
+                    const cf = field.context_field orelse return error.UnsupportedAsyncIntrinsic;
                     const canon: ctypes.Canon = if (cf.is_set)
                         .{ .context_set = .{ .ty = cf.ty, .slot = cf.slot } }
                     else
@@ -3751,10 +4214,43 @@ fn buildComponentShimFixup(
             },
             .yield => {
                 for (grp.fields) |*field| {
-                    const canon: ctypes.Canon = if (std.mem.eql(u8, field.name, "yield-cancellable"))
-                        .{ .thread_yield = true }
-                    else
-                        .{ .thread_yield = false };
+                    const canon: ctypes.Canon = .{ .thread_yield = false };
+                    try canons.append(ar, canon);
+                    try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
+                    field.satisfy_core_idx = core_func_idx;
+                    core_func_idx += 1;
+                }
+            },
+            .thread, .root => {
+                for (grp.fields) |*field| {
+                    if (field.root_unit_future_nomem != null or
+                        field.root_mem_op == .future_read_unit or
+                        field.root_mem_op == .future_write_unit)
+                    {
+                        if (grp.stream_type_idx == 0 and unit_future_ty_idx == null) {
+                            try types.append(ar, .{ .future = .{ .element = null } });
+                            try Section.appendType(&order, ar, types.items.len);
+                            unit_future_ty_idx = comp_type_idx;
+                            comp_type_idx += 1;
+                        }
+                    }
+                    if (field.is_mem_op) {
+                        field.satisfy_core_idx = async_memop_stub_core_base + field.mem_op_slot;
+                        continue;
+                    }
+                    const canon: ctypes.Canon = if (field.root_unit_future_nomem) |uf|
+                        uf.toCanon(unit_future_ty_idx.?)
+                    else if (field.direct_canon) |dc|
+                        dc
+                    else if (field.context_field) |cf|
+                        (if (cf.is_set)
+                            ctypes.Canon{ .context_set = .{ .ty = cf.ty, .slot = cf.slot } }
+                        else
+                            ctypes.Canon{ .context_get = .{ .ty = cf.ty, .slot = cf.slot } })
+                    else blk: {
+                        const ti = parseThreadField(field.name, grp.family == .root) orelse return error.UnsupportedAsyncIntrinsic;
+                        break :blk ti.toDirectCanon() orelse unreachable;
+                    };
                     try canons.append(ar, canon);
                     try order.append(ar, .{ .kind = .canon, .start = @intCast(canons.items.len - 1), .count = 1 });
                     field.satisfy_core_idx = core_func_idx;
@@ -3849,24 +4345,28 @@ fn buildComponentShimFixup(
         .count = main_core_inst_idx - shim_inst_idx,
     });
 
-    // ── Phase 4d: alias `memory` + `cabi_realloc` from main —
-    //    these are the canon.lower opts targets.
-    try aliases.append(ar, .{ .instance_export = .{
-        .sort = .{ .core = .memory },
-        .instance_idx = main_core_inst_idx,
-        .name = memory_export_name,
-    } });
-    try Section.appendAlias(&order, ar, aliases.items.len);
-    const memory_core_idx: u32 = 0; // first core-memory we alias
+    // ── Phase 4d: alias `memory` + `cabi_realloc` from main only when needed.
+    const memory_core_idx: u32 = 0; // first core-memory we alias (if needed)
+    if (memory_export_name) |mname| {
+        try aliases.append(ar, .{ .instance_export = .{
+            .sort = .{ .core = .memory },
+            .instance_idx = main_core_inst_idx,
+            .name = mname,
+        } });
+        try Section.appendAlias(&order, ar, aliases.items.len);
+    }
 
-    try aliases.append(ar, .{ .instance_export = .{
-        .sort = .{ .core = .func },
-        .instance_idx = main_core_inst_idx,
-        .name = realloc_export_name,
-    } });
-    try Section.appendAlias(&order, ar, aliases.items.len);
-    const realloc_core_idx: u32 = core_func_idx;
-    core_func_idx += 1;
+    var realloc_core_idx: u32 = 0;
+    if (realloc_export_name) |rname| {
+        try aliases.append(ar, .{ .instance_export = .{
+            .sort = .{ .core = .func },
+            .instance_idx = main_core_inst_idx,
+            .name = rname,
+        } });
+        try Section.appendAlias(&order, ar, aliases.items.len);
+        realloc_core_idx = core_func_idx;
+        core_func_idx += 1;
+    }
 
     // ── Phase 4e: alias the shim's `$imports` table. Used as the
     //    `$imports` import of the fixup module's args bundle.
@@ -3877,6 +4377,33 @@ fn buildComponentShimFixup(
     } });
     try Section.appendAlias(&order, ar, aliases.items.len);
     const shim_table_core_idx: u32 = 0; // first core-table we alias
+
+    // ── Phase 4e.2: if any `thread.new-indirect` intrinsic is imported,
+    //    emit its start-function core type `(func (param <closure_ty>))` and
+    //    alias `$main`'s `__indirect_function_table` (core table index 1).
+    var indirect_table_core_idx: ?u32 = null;
+    for (async_groups) |*grp| {
+        if (grp.family != .thread and grp.family != .root) continue;
+        for (grp.fields) |*field| {
+            if (!field.is_mem_op or field.root_mem_op != .thread_new_indirect) continue;
+            if (indirect_table_core_idx == null) {
+                const tbl_name = core_exports.indirect_table_name orelse return error.MissingIndirectFunctionTable;
+                try aliases.append(ar, .{ .instance_export = .{
+                    .sort = .{ .core = .table },
+                    .instance_idx = main_core_inst_idx,
+                    .name = tbl_name,
+                } });
+                try Section.appendAlias(&order, ar, aliases.items.len);
+                indirect_table_core_idx = 1; // second core-table after shim `$imports`
+            }
+            const params = try ar.alloc(ctypes.CoreValType, 1);
+            params[0] = field.thread_closure_ty;
+            try shim_core_types.append(ar, .{ .func = .{ .params = params, .results = &.{} } });
+            const ct_idx: u32 = @intCast(shim_core_types.items.len - 1);
+            try order.append(ar, .{ .kind = .core_type, .start = ct_idx, .count = 1 });
+            field.thread_start_type_idx = ct_idx;
+        }
+    }
 
     // ── Phase 4f: canon.lower per wired func with opts pointing
     //    at the memory + cabi_realloc indices aliased in Phase 4d.
@@ -3916,25 +4443,43 @@ fn buildComponentShimFixup(
         const mem_realloc = [_]ctypes.CanonOpt{ .{ .memory = memory_core_idx }, .{ .realloc = realloc_core_idx } };
         const mem_only = [_]ctypes.CanonOpt{.{ .memory = memory_core_idx }};
         for (async_groups) |grp| {
-            // A complex (non-primitive) element may reach a `string`/`list` whose
-            // lift needs `cabi_realloc` (e.g. `future<result<_, error-code>>`
-            // where `error-code` has an `other(option<string>)` case); a
-            // primitive element (`stream<u8>`) never does, so it stays
-            // memory-only to keep the simple cases bit-identical.
-            const elem_opts: []const ctypes.CanonOpt = if (grp.elem_raw != null) &mem_realloc else &mem_only;
+            // A complex (non-primitive) or `string` element may allocate during
+            // `read` (`cabi_realloc` needed); `write` only lifts from guest memory
+            // and never allocates.
+            const read_needs_realloc = grp.elem_raw != null or grp.elem == .string;
             for (grp.fields) |field| {
                 if (!field.is_mem_op) continue;
                 const canon: ctypes.Canon = switch (grp.family) {
                     .stream => blk: {
-                        const opts = try ar.dupe(ctypes.CanonOpt, elem_opts);
-                        break :blk if (std.mem.eql(u8, field.name, "write"))
+                        const is_async_op = std.mem.eql(u8, field.name, "read-async") or
+                            std.mem.eql(u8, field.name, "write-async");
+                        const is_write = std.mem.eql(u8, field.name, "write") or
+                            std.mem.eql(u8, field.name, "write-async");
+                        const base_opts: []const ctypes.CanonOpt = if (!is_write and read_needs_realloc) &mem_realloc else &mem_only;
+                        const opts = if (is_async_op) opt_blk: {
+                            const buf = try ar.alloc(ctypes.CanonOpt, base_opts.len + 1);
+                            @memcpy(buf[0..base_opts.len], base_opts);
+                            buf[base_opts.len] = .async_;
+                            break :opt_blk buf;
+                        } else try ar.dupe(ctypes.CanonOpt, base_opts);
+                        break :blk if (is_write)
                             .{ .stream_write = .{ .type_idx = grp.stream_type_idx, .opts = opts } }
                         else
                             .{ .stream_read = .{ .type_idx = grp.stream_type_idx, .opts = opts } };
                     },
                     .future => blk: {
-                        const opts = try ar.dupe(ctypes.CanonOpt, elem_opts);
-                        break :blk if (std.mem.eql(u8, field.name, "write"))
+                        const is_async_op = std.mem.eql(u8, field.name, "read-async") or
+                            std.mem.eql(u8, field.name, "write-async");
+                        const is_write = std.mem.eql(u8, field.name, "write") or
+                            std.mem.eql(u8, field.name, "write-async");
+                        const base_opts: []const ctypes.CanonOpt = if (!is_write and read_needs_realloc) &mem_realloc else &mem_only;
+                        const opts = if (is_async_op) opt_blk: {
+                            const buf = try ar.alloc(ctypes.CanonOpt, base_opts.len + 1);
+                            @memcpy(buf[0..base_opts.len], base_opts);
+                            buf[base_opts.len] = .async_;
+                            break :opt_blk buf;
+                        } else try ar.dupe(ctypes.CanonOpt, base_opts);
+                        break :blk if (is_write)
                             .{ .future_write = .{ .type_idx = grp.stream_type_idx, .opts = opts } }
                         else
                             .{ .future_read = .{ .type_idx = grp.stream_type_idx, .opts = opts } };
@@ -3967,6 +4512,23 @@ fn buildComponentShimFixup(
                     .subtask => unreachable, // subtask.drop/cancel are never mem-op
                     .context => unreachable, // context.get/set are never mem-op
                     .yield => unreachable, // thread.yield is never mem-op
+                    .thread, .root => switch (field.root_mem_op) {
+                        .thread_new_indirect => .{ .thread_new_indirect = .{
+                            .func_ty_idx = field.thread_start_type_idx,
+                            .table_idx = indirect_table_core_idx.?,
+                        } },
+                        .waitable_set_wait => .{ .waitable_set_wait = .{ .cancellable = false, .memory = memory_core_idx } },
+                        .waitable_set_poll => .{ .waitable_set_poll = .{ .cancellable = false, .memory = memory_core_idx } },
+                        .future_read_unit => blk: {
+                            const opts = try ar.dupe(ctypes.CanonOpt, &.{ .{ .memory = memory_core_idx }, .async_ });
+                            break :blk .{ .future_read = .{ .type_idx = unit_future_ty_idx.?, .opts = opts } };
+                        },
+                        .future_write_unit => blk: {
+                            const opts = try ar.dupe(ctypes.CanonOpt, &.{ .{ .memory = memory_core_idx }, .async_ });
+                            break :blk .{ .future_write = .{ .type_idx = unit_future_ty_idx.?, .opts = opts } };
+                        },
+                        .none => unreachable,
+                    },
                 };
                 try canons.append(ar, canon);
                 core_func_idx += 1;
@@ -4331,7 +4893,7 @@ fn buildComponentShimFixup(
     const comp: ctypes.Component = .{
         .core_modules = core_modules,
         .core_instances = try core_instances.toOwnedSlice(ar),
-        .core_types = &.{},
+        .core_types = try shim_core_types.toOwnedSlice(ar),
         .components = try nested_components.toOwnedSlice(ar),
         .instances = try instances.toOwnedSlice(ar),
         .aliases = try aliases.toOwnedSlice(ar),
@@ -4398,6 +4960,9 @@ const CoreExports = struct {
     /// Name under which the core module exports its `cabi_realloc`
     /// func, or null if no func export with that name exists.
     realloc_name: ?[]const u8,
+    /// Name under which the core module exports `__indirect_function_table`,
+    /// or null if absent (needed by `thread.new-indirect`).
+    indirect_table_name: ?[]const u8 = null,
     /// True iff the core module's linear memory uses 64-bit addressing (memory64 / cm64).
     is_memory64: bool = false,
 };
@@ -4416,6 +4981,7 @@ fn probeCoreExports(core_bytes: []const u8) !CoreExports {
 
     var memory_name: ?[]const u8 = null;
     var realloc_name: ?[]const u8 = null;
+    var indirect_table_name: ?[]const u8 = null;
     var is_memory64: bool = false;
 
     var i: usize = 8;
@@ -4516,6 +5082,9 @@ fn probeCoreExports(core_bytes: []const u8) !CoreExports {
                         0 => if (std.mem.eql(u8, name, "cabi_realloc")) {
                             realloc_name = name;
                         },
+                        1 => if (std.mem.eql(u8, name, "__indirect_function_table")) {
+                            indirect_table_name = name;
+                        },
                         2 => if (memory_name == null) {
                             // First memory export wins; canonical convention
                             // is "memory" but a malformed name shouldn't trip
@@ -4532,7 +5101,12 @@ fn probeCoreExports(core_bytes: []const u8) !CoreExports {
         }
     }
 
-    return .{ .memory_name = memory_name, .realloc_name = realloc_name, .is_memory64 = is_memory64 };
+    return .{
+        .memory_name = memory_name,
+        .realloc_name = realloc_name,
+        .indirect_table_name = indirect_table_name,
+        .is_memory64 = is_memory64,
+    };
 }
 
 fn readU32Leb(buf: []const u8, start: usize) !LebRead {
@@ -6102,6 +6676,327 @@ test "probeCoreExports: detects 64-bit linear memory (memory64 / cm64)" {
     const exp64 = try probeCoreExports(&core64);
     try testing.expectEqualStrings("memory", exp64.memory_name.?);
     try testing.expect(exp64.is_memory64);
+}
+
+test "buildComponent: WASI 0.3.3 [thread] + [context] slot 1 + $root + table32/table64 thread.new-indirect" {
+    const wit =
+        \\package local:p@0.1.0;
+        \\interface run {
+        \\    run: async func() -> result;
+        \\}
+        \\world hello {
+        \\    export run;
+        \\}
+    ;
+    const ct_payload = try metadata_encode.encodeWorldFromSource(testing.allocator, wit, "hello");
+    defer testing.allocator.free(ct_payload);
+
+    const Helpers = struct {
+        fn appendSection(out: *std.ArrayList(u8), a: std.mem.Allocator, id: u8, body: []const u8) !void {
+            try out.append(a, id);
+            try writeU32Leb(a, out, @intCast(body.len));
+            try out.appendSlice(a, body);
+        }
+        fn appendComponentType(out: *std.ArrayList(u8), a: std.mem.Allocator, payload: []const u8) !void {
+            var b = std.ArrayList(u8).empty;
+            defer b.deinit(a);
+            const name = "component-type:hello";
+            try writeU32Leb(a, &b, @intCast(name.len));
+            try b.appendSlice(a, name);
+            try b.appendSlice(a, payload);
+            try appendSection(out, a, 0, b.items);
+        }
+        fn appendFuncImport(b: *std.ArrayList(u8), a: std.mem.Allocator, mod: []const u8, field: []const u8, ty_idx: u32) !void {
+            try writeU32Leb(a, b, @intCast(mod.len));
+            try b.appendSlice(a, mod);
+            try writeU32Leb(a, b, @intCast(field.len));
+            try b.appendSlice(a, field);
+            try b.append(a, 0x00);
+            try writeU32Leb(a, b, ty_idx);
+        }
+    };
+
+    // Case 1: `[thread]` + `[context]` slot 1 without `thread.new-indirect` -> fast path (1 core module).
+    {
+        var core = std.ArrayList(u8).empty;
+        defer core.deinit(testing.allocator);
+        try core.appendSlice(testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+        // Types: 0: (i32)->(), 1: ()->(i32), 2: (i32)->(i32), 3: ()->()
+        try Helpers.appendSection(&core, testing.allocator, 1, &.{
+            4,
+            0x60, 1, 0x7f, 0,
+            0x60, 0, 1,    0x7f,
+            0x60, 1, 0x7f, 1,
+            0x7f, 0x60, 0, 0,
+        });
+        var imps = std.ArrayList(u8).empty;
+        defer imps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &imps, 11);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[task-return]local:p/run@0.1.0#run", "task-return", 0);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[context]", "get-i32-1", 1);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[context]", "set-i32-1", 0);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "index", 1);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "resume-later", 0);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "suspend", 1);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "yield", 1);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "suspend-then-resume", 2);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "yield-then-resume", 2);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "suspend-then-promote", 2);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "yield-then-promote", 2);
+        try Helpers.appendSection(&core, testing.allocator, 2, imps.items);
+        try Helpers.appendSection(&core, testing.allocator, 3, &.{ 1, 3 });
+        var exps = std.ArrayList(u8).empty;
+        defer exps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &exps, 1);
+        const run_name = "local:p/run@0.1.0#run";
+        try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
+        try exps.appendSlice(testing.allocator, run_name);
+        try exps.appendSlice(testing.allocator, &.{ 0x00, 11 });
+        try Helpers.appendSection(&core, testing.allocator, 7, exps.items);
+        try Helpers.appendSection(&core, testing.allocator, 10, &.{ 1, 6, 0, 0x41, 0x00, 0x10, 0x00, 0x0b });
+        try Helpers.appendComponentType(&core, testing.allocator, ct_payload);
+
+        const comp_bytes = try buildComponent(testing.allocator, core.items);
+        defer testing.allocator.free(comp_bytes);
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const loaded = try loader.load(comp_bytes, arena.allocator());
+        try testing.expectEqual(@as(usize, 1), loaded.core_modules.len);
+        var saw: u16 = 0;
+        for (loaded.canons) |c| switch (c) {
+            .thread_index => saw |= 1 << 0,
+            .thread_resume_later => saw |= 1 << 1,
+            .thread_suspend => saw |= 1 << 2,
+            .thread_yield => |canc| {
+                try testing.expect(!canc);
+                saw |= 1 << 3;
+            },
+            .thread_suspend_then_resume => saw |= 1 << 4,
+            .thread_yield_then_resume => saw |= 1 << 5,
+            .thread_suspend_then_promote => saw |= 1 << 6,
+            .thread_yield_then_promote => saw |= 1 << 7,
+            .context_get => |cx| if (cx.ty == .i32 and cx.slot == 1) {
+                saw |= 1 << 8;
+            },
+            .context_set => |cx| if (cx.ty == .i32 and cx.slot == 1) {
+                saw |= 1 << 9;
+            },
+            else => {},
+        };
+        try testing.expectEqual(@as(u16, (1 << 10) - 1), saw);
+    }
+
+    // Case 2: `$root` + `thread.new-indirect` on table64 with i64 closure (memory64/cm64) + `[future]future<u8>` read-async/write-async.
+    {
+        var core = std.ArrayList(u8).empty;
+        defer core.deinit(testing.allocator);
+        try core.appendSlice(testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+        // Types: 0: (i32)->(), 1: (i64, i64)->(i32), 2: (i32, i64)->(i32), 3: ()->()
+        try Helpers.appendSection(&core, testing.allocator, 1, &.{
+            4,
+            0x60, 1, 0x7f, 0,
+            0x60, 2, 0x7e, 0x7e, 1, 0x7f,
+            0x60, 2, 0x7f, 0x7e, 1, 0x7f,
+            0x60, 0, 0,
+        });
+        var imps = std.ArrayList(u8).empty;
+        defer imps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &imps, 4);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[task-return]local:p/run@0.1.0#run", "task-return", 0);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "$root", "[thread-new-indirect-v0]", 1);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[future]future<u8>", "read-async", 2);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[future]future<u8>", "write-async", 2);
+        try Helpers.appendSection(&core, testing.allocator, 2, imps.items);
+        try Helpers.appendSection(&core, testing.allocator, 3, &.{ 1, 3 });
+        // Table 0: funcref, flags=0x05 (has_max | is_64), min=2, max=2
+        try Helpers.appendSection(&core, testing.allocator, 4, &.{ 1, 0x70, 0x05, 2, 2 });
+        // Memory 0: memory64 (flags=0x04), min=1
+        try Helpers.appendSection(&core, testing.allocator, 5, &.{ 1, 0x04, 1 });
+        var exps = std.ArrayList(u8).empty;
+        defer exps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &exps, 3);
+        const run_name = "local:p/run@0.1.0#run";
+        try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
+        try exps.appendSlice(testing.allocator, run_name);
+        try exps.appendSlice(testing.allocator, &.{ 0x00, 4 });
+        const tbl_name = "__indirect_function_table";
+        try writeU32Leb(testing.allocator, &exps, @intCast(tbl_name.len));
+        try exps.appendSlice(testing.allocator, tbl_name);
+        try exps.appendSlice(testing.allocator, &.{ 0x01, 0 });
+        try writeU32Leb(testing.allocator, &exps, 6);
+        try exps.appendSlice(testing.allocator, "memory");
+        try exps.appendSlice(testing.allocator, &.{ 0x02, 0 });
+        try Helpers.appendSection(&core, testing.allocator, 7, exps.items);
+        try Helpers.appendSection(&core, testing.allocator, 10, &.{ 1, 6, 0, 0x41, 0x00, 0x10, 0x00, 0x0b });
+        try Helpers.appendComponentType(&core, testing.allocator, ct_payload);
+
+        const comp_bytes = try buildComponent(testing.allocator, core.items);
+        defer testing.allocator.free(comp_bytes);
+
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const loaded = try loader.load(comp_bytes, arena.allocator());
+        try testing.expectEqual(@as(usize, 3), loaded.core_modules.len);
+        try testing.expectEqual(@as(usize, 1), loaded.core_types.len);
+        try testing.expectEqual(ctypes.CoreValType.i64, loaded.core_types[0].func.params[0]);
+        var saw_tni = false;
+        var saw_async_read = false;
+        var saw_async_write = false;
+        for (loaded.canons) |c| switch (c) {
+            .thread_new_indirect => |tni| {
+                saw_tni = true;
+                try testing.expectEqual(@as(u32, 0), tni.func_ty_idx);
+                try testing.expectEqual(@as(u32, 1), tni.table_idx);
+            },
+            .future_read => |rw| {
+                for (rw.opts) |o| if (o == .async_) {
+                    saw_async_read = true;
+                };
+            },
+            .future_write => |rw| {
+                for (rw.opts) |o| if (o == .async_) {
+                    saw_async_write = true;
+                };
+            },
+            else => {},
+        };
+        try testing.expect(saw_tni and saw_async_read and saw_async_write);
+    }
+
+    // Case 3: `thread.new-indirect` without `__indirect_function_table` fails cleanly.
+    {
+        var core = std.ArrayList(u8).empty;
+        defer core.deinit(testing.allocator);
+        try core.appendSlice(testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+        try Helpers.appendSection(&core, testing.allocator, 1, &.{
+            3,
+            0x60, 1, 0x7f, 0,
+            0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+            0x60, 0, 0,
+        });
+        var imps = std.ArrayList(u8).empty;
+        defer imps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &imps, 2);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[task-return]local:p/run@0.1.0#run", "task-return", 0);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[thread]", "new-indirect", 1);
+        try Helpers.appendSection(&core, testing.allocator, 2, imps.items);
+        try Helpers.appendSection(&core, testing.allocator, 3, &.{ 1, 2 });
+        var exps = std.ArrayList(u8).empty;
+        defer exps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &exps, 1);
+        const run_name = "local:p/run@0.1.0#run";
+        try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
+        try exps.appendSlice(testing.allocator, run_name);
+        try exps.appendSlice(testing.allocator, &.{ 0x00, 2 });
+        try Helpers.appendSection(&core, testing.allocator, 7, exps.items);
+        try Helpers.appendSection(&core, testing.allocator, 10, &.{ 1, 6, 0, 0x41, 0x00, 0x10, 0x00, 0x0b });
+        try Helpers.appendComponentType(&core, testing.allocator, ct_payload);
+
+        try testing.expectError(error.MissingIndirectFunctionTable, buildComponent(testing.allocator, core.items));
+    }
+
+    // Case 4: `$root` unit-future + `[waitable-set-wait]` + `[stream]stream<u8>` `read-async`/`write-async`.
+    {
+        var core = std.ArrayList(u8).empty;
+        defer core.deinit(testing.allocator);
+        try core.appendSlice(testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+        // Types: 0: (i32)->(), 1: ()->(i64), 2: (i32, i32)->(i32), 3: (i32, i32, i32)->(i32), 4: ()->()
+        try Helpers.appendSection(&core, testing.allocator, 1, &.{
+            5,
+            0x60, 1, 0x7f, 0,
+            0x60, 0, 1, 0x7e,
+            0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+            0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f,
+            0x60, 0, 0,
+        });
+        var imps = std.ArrayList(u8).empty;
+        defer imps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &imps, 7);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[task-return]local:p/run@0.1.0#run", "task-return", 0);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "$root", "[future-new-unit]", 1);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "$root", "[future-drop-readable-unit]", 0);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "$root", "[async-lower][future-read-unit]", 2);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "$root", "[waitable-set-wait]", 2);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[stream]stream<u8>", "read-async", 3);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[stream]stream<u8>", "write-async", 3);
+        try Helpers.appendSection(&core, testing.allocator, 2, imps.items);
+        try Helpers.appendSection(&core, testing.allocator, 3, &.{ 1, 4 });
+        try Helpers.appendSection(&core, testing.allocator, 5, &.{ 1, 0x00, 1 });
+        var exps = std.ArrayList(u8).empty;
+        defer exps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &exps, 2);
+        try writeU32Leb(testing.allocator, &exps, 6);
+        try exps.appendSlice(testing.allocator, "memory");
+        try exps.appendSlice(testing.allocator, &.{ 0x02, 0 });
+        const run_name = "local:p/run@0.1.0#run";
+        try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
+        try exps.appendSlice(testing.allocator, run_name);
+        try exps.appendSlice(testing.allocator, &.{ 0x00, 7 });
+        try Helpers.appendSection(&core, testing.allocator, 7, exps.items);
+        try Helpers.appendSection(&core, testing.allocator, 10, &.{ 1, 6, 0, 0x41, 0x00, 0x10, 0x00, 0x0b });
+        try Helpers.appendComponentType(&core, testing.allocator, ct_payload);
+
+        const comp_bytes = try buildComponent(testing.allocator, core.items);
+        defer testing.allocator.free(comp_bytes);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const loaded = try loader.load(comp_bytes, arena.allocator());
+        var saw_unit_new = false;
+        var saw_unit_read = false;
+        var saw_ws_wait = false;
+        var saw_stream_read_async = false;
+        var saw_stream_write_async = false;
+        for (loaded.canons) |c| switch (c) {
+            .future_new => saw_unit_new = true,
+            .future_read => |rw| for (rw.opts) |o| if (o == .async_) {
+                saw_unit_read = true;
+            },
+            .waitable_set_wait => saw_ws_wait = true,
+            .stream_read => |rw| for (rw.opts) |o| if (o == .async_) {
+                saw_stream_read_async = true;
+            },
+            .stream_write => |rw| for (rw.opts) |o| if (o == .async_) {
+                saw_stream_write_async = true;
+            },
+            else => {},
+        };
+        try testing.expect(saw_unit_new and saw_unit_read and saw_ws_wait and saw_stream_read_async and saw_stream_write_async);
+    }
+
+    // Case 5: Mixed i32/i64 context slot widths are rejected cleanly.
+    {
+        var core = std.ArrayList(u8).empty;
+        defer core.deinit(testing.allocator);
+        try core.appendSlice(testing.allocator, &.{ 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 });
+        try Helpers.appendSection(&core, testing.allocator, 1, &.{
+            4,
+            0x60, 1, 0x7f, 0,
+            0x60, 0, 1, 0x7f,
+            0x60, 0, 1, 0x7e,
+            0x60, 0, 0,
+        });
+        var imps = std.ArrayList(u8).empty;
+        defer imps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &imps, 3);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[task-return]local:p/run@0.1.0#run", "task-return", 0);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[context]", "get-i32-0", 1);
+        try Helpers.appendFuncImport(&imps, testing.allocator, "[context]", "get-i64-1", 2);
+        try Helpers.appendSection(&core, testing.allocator, 2, imps.items);
+        try Helpers.appendSection(&core, testing.allocator, 3, &.{ 1, 3 });
+        var exps = std.ArrayList(u8).empty;
+        defer exps.deinit(testing.allocator);
+        try writeU32Leb(testing.allocator, &exps, 1);
+        const run_name = "local:p/run@0.1.0#run";
+        try writeU32Leb(testing.allocator, &exps, @intCast(run_name.len));
+        try exps.appendSlice(testing.allocator, run_name);
+        try exps.appendSlice(testing.allocator, &.{ 0x00, 3 });
+        try Helpers.appendSection(&core, testing.allocator, 7, exps.items);
+        try Helpers.appendSection(&core, testing.allocator, 10, &.{ 1, 6, 0, 0x41, 0x00, 0x10, 0x00, 0x0b });
+        try Helpers.appendComponentType(&core, testing.allocator, ct_payload);
+
+        try testing.expectError(error.UnsupportedAsyncIntrinsic, buildComponent(testing.allocator, core.items));
+    }
 }
 
 // ── #248: resource built-in intrinsic import wiring tests ───────────

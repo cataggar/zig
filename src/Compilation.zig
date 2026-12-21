@@ -6509,6 +6509,12 @@ fn addCommonCCArgs(
                 .psx => try argv.append("-D__psx__"),
                 .psp => try argv.append("-D__PSP__"),
                 .vita => try argv.append("-D__vita__"),
+                .wasip3 => {
+                    try argv.append("-D__wasip3__");
+                    if (comp.config.link_libc) {
+                        try argv.append("-D__wasi_cooperative_threads__");
+                    }
+                },
                 else => {},
             }
 
@@ -7476,6 +7482,8 @@ pub fn buildOutputFromZig(
 
     const strip = comp.compilerRtStrip();
     const optimize_mode = comp.compilerRtOptMode();
+    const wasip3_mt = comp.root_mod.resolved_target.result.os.tag == .wasip3 and
+        comp.config.any_non_single_threaded;
 
     const config = Config.resolve(.{
         .output_mode = output_mode,
@@ -7487,6 +7495,8 @@ pub fn buildOutputFromZig(
         .root_optimize_mode = optimize_mode,
         .root_strip = strip,
         .link_libc = comp.config.link_libc,
+        .use_llvm = if (wasip3_mt) comp.config.use_llvm else null,
+        .any_non_single_threaded = wasip3_mt,
         .any_unwind_tables = comp.root_mod.unwind_tables != .none,
         .any_error_tracing = false,
         .root_error_tracing = false,
@@ -7505,6 +7515,7 @@ pub fn buildOutputFromZig(
         .inherited = .{
             .resolved_target = comp.root_mod.resolved_target,
             .strip = strip,
+            .single_threaded = if (wasip3_mt) false else null,
             .stack_check = false,
             .stack_protector = 0,
             .red_zone = comp.root_mod.red_zone,

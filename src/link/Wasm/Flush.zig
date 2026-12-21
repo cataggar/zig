@@ -997,7 +997,8 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
     }
 
-    if (shared_memory and virtual_addrs.tls_base == null) {
+    const has_tls = shared_memory or wasm.hasCooperativeTls();
+    if (has_tls and virtual_addrs.tls_base == null) {
         virtual_addrs.tls_base = 0;
         virtual_addrs.tls_size = 0;
         virtual_addrs.tls_align = .@"1";
@@ -1079,9 +1080,10 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
     }
     f.memory_layout_finished = true;
 
-    // When we have TLS GOT entries and shared memory is enabled, we must
-    // perform runtime relocations or else we don't create the function.
-    if (!is_obj and shared_memory and virtual_addrs.tls_base != null) {
+    // When we have TLS GOT entries and TLS is active (shared memory or
+    // cooperative wasip3 threading), emit `__wasm_init_tls` and the TLS
+    // globals so spawned threads can initialize their per-thread TLS block.
+    if (!is_obj and has_tls and virtual_addrs.tls_base != null) {
         // This logic that checks `any_tls_relocs` is missing the part where it
         // also notices threadlocal globals from Zcu code.
         if (wasm.any_tls_relocs) try wasm.addFunction(.__wasm_apply_global_tls_relocs, &.{}, &.{});
@@ -1350,7 +1352,7 @@ pub fn finish(f: *Flush, wasm: *Wasm) !void {
         }
         exports_len += wasm.function_exports.entries.len;
 
-        if (wasm.export_table and f.indirect_function_table.entries.len > 0) {
+        if ((wasm.export_table or wasm.shouldExportTable()) and f.indirect_function_table.entries.len > 0) {
             const name = "__indirect_function_table";
             const index: u32 = @intCast(
                 wasm.table_imports.getIndex(wasm.preloaded_strings.__indirect_function_table) orelse
@@ -3120,7 +3122,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
         // their first argument the destination address.
         appendReservedAddrConst(binary_bytes, start_addr, is64);
 
-        if (shared_memory and segment.isTls(wasm)) {
+        if ((shared_memory or wasm.hasCooperativeTls()) and segment.isTls(wasm)) {
             // When we initialize the TLS segment we also set the `__tls_base`
             // global.  This allows the runtime to use this static copy of the
             // TLS data for the first/main thread.
@@ -3192,7 +3194,7 @@ fn emitInitMemoryFunction(wasm: *const Wasm, binary_bytes: *ArrayList(u8)) Alloc
         if (segment.isBss(wasm)) continue;
         // The TLS region should not be dropped since its is needed
         // during the initialization of each thread (__wasm_init_tls).
-        if (shared_memory and segment.isTls(wasm)) continue;
+        if ((shared_memory or wasm.hasCooperativeTls()) and segment.isTls(wasm)) continue;
 
         try binary_bytes.ensureUnusedCapacity(gpa, 1 + 5 + 5 + 1);
 
@@ -3209,7 +3211,7 @@ fn emitInitTlsFunction(wasm: *const Wasm, bytes: *ArrayList(u8)) Allocator.Error
     const comp = wasm.base.comp;
     const gpa = comp.gpa;
 
-    assert(comp.config.shared_memory);
+    assert(comp.config.shared_memory or wasm.hasCooperativeTls());
 
     try bytes.ensureUnusedCapacity(gpa, 5 * 10 + 8);
 
@@ -3238,11 +3240,8 @@ fn emitInitTlsFunction(wasm: *const Wasm, bytes: *ArrayList(u8)) Allocator.Error
             bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.local_get));
             appendReservedUleb32(bytes, param_local);
 
-            bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
-            appendReservedUleb32(bytes, 0); //segment offset
-
-            bytes.appendAssumeCapacity(@backingInt(std.wasm.Opcode.i32_const));
-            appendReservedUleb32(bytes, group_size); //segment offset
+            appendReservedI32Const(bytes, 0); // segment offset
+            appendReservedI32Const(bytes, @bitCast(group_size)); // byte count
         }
 
         // perform the bulk-memory operation to initialize the data segment

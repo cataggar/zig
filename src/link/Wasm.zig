@@ -414,6 +414,45 @@ pub fn shouldExportStackPointer(wasm: *const Wasm) bool {
     );
 }
 
+/// Returns true when `__indirect_function_table` should be exported by default
+/// so Component Model `thread.new-indirect` (`0x27`) can alias it on `wasip3`.
+/// Suppressed for `--pie`, `--shared`, and `--import-table` modes where the table
+/// is imported rather than exported.
+pub fn shouldExportTableForConfig(
+    output_mode: std.lang.OutputMode,
+    link_mode: std.lang.LinkMode,
+    pie: bool,
+    import_table: bool,
+    os_tag: std.Target.Os.Tag,
+) bool {
+    if (import_table or pie) return false;
+    if (output_mode == .Obj or output_mode == .Lib) return false;
+    _ = link_mode;
+    return os_tag == .wasip3;
+}
+
+pub fn shouldExportTable(wasm: *const Wasm) bool {
+    if (wasm.base.isRelocatable()) return false;
+    const comp = wasm.base.comp;
+    const target = &comp.root_mod.resolved_target.result;
+    return shouldExportTableForConfig(
+        comp.config.output_mode,
+        comp.config.link_mode,
+        comp.config.pie,
+        wasm.import_table,
+        target.os.tag,
+    );
+}
+
+/// Returns true when `wasip3` cooperative threads require non-shared-memory
+/// TLS (`__tls_base`/`__wasm_init_tls` with a passive TLS data segment).
+pub fn hasCooperativeTls(wasm: *const Wasm) bool {
+    if (wasm.base.isRelocatable()) return false;
+    const comp = wasm.base.comp;
+    const target = &comp.root_mod.resolved_target.result;
+    return target.os.tag == .wasip3 and comp.config.any_non_single_threaded;
+}
+
 pub fn appendGlobalExportUnique(wasm: *Wasm, gpa: Allocator, exp: GlobalExport) Allocator.Error!void {
     for (wasm.global_exports.items) |existing| {
         if (existing.name == exp.name) return;
@@ -2468,6 +2507,7 @@ pub const DataSegmentId = enum(u32) {
                 comp.root_mod.resolved_target.result.cpu.has(.wasm, .bulk_memory);
         }
         if (comp.config.import_memory or comp.config.shared_memory) return true;
+        if (wasm.hasCooperativeTls() and id.isTls(wasm)) return true;
         return switch (unpack(id, wasm)) {
             .__zig_error_names,
             .__zig_error_name_table,
@@ -4202,7 +4242,7 @@ pub fn markFunctionImport(
             } else if (name == wasm.preloaded_strings.__wasm_call_ctors) {
                 try wasm.resolveFunctionSynthetic(import, .__wasm_call_ctors, &.{}, &.{});
             } else if (name == wasm.preloaded_strings.__wasm_init_tls) {
-                try wasm.resolveFunctionSynthetic(import, .__wasm_init_tls, &.{.i32}, &.{});
+                try wasm.resolveFunctionSynthetic(import, .__wasm_init_tls, &.{if (wasm.pointerSize() == 8) .i64 else .i32}, &.{});
             } else {
                 try wasm.function_imports.put(gpa, name, .fromObject(func_index, wasm));
             }
@@ -5543,6 +5583,17 @@ test "shouldExportStackPointerForConfig" {
     try std.testing.expect(!shouldExportStackPointerForConfig(.Exe, .static, false, .command, .wasip2));
     try std.testing.expect(!shouldExportStackPointerForConfig(.Obj, .static, true, .reactor, .wasip3));
     try std.testing.expect(!shouldExportStackPointerForConfig(.Lib, .static, true, .reactor, .wasip3));
+}
+
+test "shouldExportTableForConfig" {
+    try std.testing.expect(shouldExportTableForConfig(.Exe, .static, false, false, .wasip3));
+    try std.testing.expect(!shouldExportTableForConfig(.Exe, .static, true, false, .wasip3));
+    try std.testing.expect(!shouldExportTableForConfig(.Lib, .dynamic, false, false, .wasip3));
+    try std.testing.expect(!shouldExportTableForConfig(.Exe, .static, false, true, .wasip3));
+    try std.testing.expect(!shouldExportTableForConfig(.Obj, .static, false, false, .wasip3));
+    try std.testing.expect(!shouldExportTableForConfig(.Lib, .static, false, false, .wasip3));
+    try std.testing.expect(!shouldExportTableForConfig(.Exe, .static, false, false, .wasip2));
+    try std.testing.expect(!shouldExportTableForConfig(.Exe, .static, false, false, .wasi));
 }
 
 test {

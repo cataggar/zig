@@ -237,7 +237,8 @@ fn collectLiveMethodsForCore(
     for (core_iface.imports) |imp| {
         if (std.mem.eql(u8, imp.module_name, "env") or
             std.mem.eql(u8, imp.module_name, "__main_module__") or
-            std.mem.eql(u8, imp.module_name, "wasi_snapshot_preview1"))
+            std.mem.eql(u8, imp.module_name, "wasi_snapshot_preview1") or
+            std.mem.eql(u8, imp.module_name, "$root"))
         {
             continue;
         }
@@ -457,7 +458,8 @@ pub fn linkComponent(
         if (std.mem.eql(u8, imp.module_name, "wasi_snapshot_preview1")) {
             imports_preview1 = true;
         } else if (!std.mem.eql(u8, imp.module_name, "env") and
-            !std.mem.eql(u8, imp.module_name, "__main_module__"))
+            !std.mem.eql(u8, imp.module_name, "__main_module__") and
+            !std.mem.eql(u8, imp.module_name, "$root"))
         {
             imports_other = true;
             if (std.mem.indexOf(u8, imp.module_name, "@0.3.") != null) {

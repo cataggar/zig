@@ -13,7 +13,7 @@ const posix = std.posix;
 const windows = std.os.windows;
 const testing = std.testing;
 
-pub const use_pthreads = native_os != .windows and !native_os.isWasi() and builtin.link_libc;
+pub const use_pthreads = native_os != .windows and (!native_os.isWasi() or native_os == .wasip3) and builtin.link_libc;
 
 const Impl = if (native_os == .windows)
     WindowsThreadImpl
@@ -21,6 +21,8 @@ else if (use_pthreads)
     PosixThreadImpl
 else if (native_os == .linux)
     LinuxThreadImpl
+else if (native_os == .wasip3)
+    Wasip3ThreadImpl
 else if (native_os.isWasi())
     WasiThreadImpl
 else
@@ -306,7 +308,7 @@ pub const SpawnConfig = struct {
     /// The allocator to be used to allocate memory for the to-be-spawned thread
     allocator: ?std.mem.Allocator = null,
 
-    pub const default_stack_size = 16 * 1024 * 1024;
+    pub const default_stack_size = if (native_os == .wasip3) 256 * 1024 else 16 * 1024 * 1024;
 };
 
 pub const SpawnError = error{
@@ -384,6 +386,10 @@ pub fn yield() YieldError!void {
         .SUCCESS, .NO_YIELD_PERFORMED => return,
         else => return error.SystemCannotYield,
     };
+    if (native_os == .wasip3) {
+        _ = std.os.wasi.p3.threadYield();
+        return;
+    }
     switch (posix.errno(posix.system.sched_yield())) {
         .SUCCESS => return,
         .NOSYS => return error.SystemCannotYield,
@@ -685,6 +691,9 @@ const PosixThreadImpl = struct {
             .serenity => {
                 return @as(u32, @bitCast(c.pthread_self()));
             },
+            .wasip3 => {
+                return if (builtin.single_threaded) 0 else @bitCast(std.os.wasi.p3.threadIndex());
+            },
             else => {
                 return @intFromPtr(c.pthread_self());
             },
@@ -695,6 +704,9 @@ const PosixThreadImpl = struct {
         switch (native_os) {
             .linux => {
                 return LinuxThreadImpl.getCpuCount();
+            },
+            .wasip3 => {
+                return 1;
             },
             .emscripten => {
                 return @as(usize, @intCast(std.os.emscripten.emscripten_num_logical_cores()));
@@ -767,7 +779,10 @@ const PosixThreadImpl = struct {
         // Use the same set of parameters used by the libc-less impl.
         const stack_size = @max(config.stack_size, 16 * 1024);
         assert(c.pthread_attr_setstacksize(&attr, stack_size) == .SUCCESS);
-        assert(c.pthread_attr_setguardsize(&attr, std.heap.pageSize()) == .SUCCESS);
+        // WASI does not support memory protection for stack guard pages.
+        if (native_os != .wasip3) {
+            assert(c.pthread_attr_setguardsize(&attr, std.heap.pageSize()) == .SUCCESS);
+        }
 
         var handle: c.pthread_t = undefined;
         switch (c.pthread_create(
@@ -1174,6 +1189,265 @@ const WasiThreadImpl = struct {
             \\ local.set %[ret]
             : [ret] "=r" (-> u32),
         );
+    }
+};
+
+/// WASI 0.3.3 cooperative threading (`🧵`) implementation for `wasip3` targets.
+/// Does not require core Wasm shared memory or atomics.
+const Wasip3ThreadImpl = struct {
+    const p3 = std.os.wasi.p3;
+
+    thread: *CoopThread,
+
+    pub const ThreadHandle = i32;
+
+    const CoopState = enum(u8) { running, completed, detached };
+
+    const CoopThread = struct {
+        tid: i32 = -1,
+        join_futex: u32 = 0,
+        state: CoopState = .running,
+        memory: []align(16) u8,
+        shadow_stack_len: usize,
+        allocator: std.mem.Allocator,
+        tls_address: usize = 0,
+        raw_ptr: usize = 0,
+        call_back: *const fn (usize) void = undefined,
+        next_deferred: ?*CoopThread = null,
+
+        fn deinit(self: *@This()) void {
+            if (builtin.mode == .debug or builtin.mode == .safe) {
+                if (self.shadow_stack_len >= p3.ShadowStack.canary_size) {
+                    const w0 = std.mem.readInt(u64, self.memory[0..8], .little);
+                    const w1 = std.mem.readInt(u64, self.memory[8..16], .little);
+                    if (w0 != p3.stack_canary or w1 != p3.stack_canary) {
+                        @panic("wasip3 std.Thread shadow stack overflow");
+                    }
+                }
+            }
+            const allocator = self.allocator;
+            const memory = self.memory;
+            allocator.free(memory);
+        }
+    };
+
+    var deferred_free_head: ?*CoopThread = null;
+
+    fn drainDeferredFrees() void {
+        var cur = deferred_free_head;
+        deferred_free_head = null;
+        while (cur) |td| {
+            const next = td.next_deferred;
+            td.deinit();
+            cur = next;
+        }
+    }
+
+    fn getCurrentId() Id {
+        if (builtin.single_threaded) return 0;
+        return @bitCast(p3.threadIndex());
+    }
+
+    fn getCpuCount() CpuCountError!usize {
+        return 1;
+    }
+
+    fn getHandle(self: Impl) ThreadHandle {
+        return self.thread.tid;
+    }
+
+    fn detach(self: Impl) void {
+        switch (self.thread.state) {
+            .running => {
+                self.thread.state = .detached;
+            },
+            .completed => self.thread.deinit(),
+            .detached => unreachable,
+        }
+    }
+
+    fn join(self: Impl) void {
+        drainDeferredFrees();
+        defer self.thread.deinit();
+
+        while (self.thread.state != .completed) {
+            _ = p3.futexWait(&self.thread.join_futex, 0);
+            if (self.thread.state != .completed) {
+                _ = p3.threadYield();
+            }
+        }
+    }
+
+    const use_self_hosted_tls = !builtin.single_threaded and builtin.zig_backend == .stage2_wasm;
+
+    extern fn __wasm_init_tls(memory: [*]u8) void;
+
+    inline fn __tls_size() usize {
+        return asm volatile (if (target.cpu.arch == .wasm64)
+                \\ .globaltype __tls_size, i64, immutable
+                \\ global.get __tls_size
+                \\ local.set %[ret]
+            else
+                \\ .globaltype __tls_size, i32, immutable
+                \\ global.get __tls_size
+                \\ local.set %[ret]
+            : [ret] "=r" (-> usize),
+        );
+    }
+
+    inline fn __tls_align() usize {
+        return asm volatile (if (target.cpu.arch == .wasm64)
+                \\ .globaltype __tls_align, i64, immutable
+                \\ global.get __tls_align
+                \\ local.set %[ret]
+            else
+                \\ .globaltype __tls_align, i32, immutable
+                \\ global.get __tls_align
+                \\ local.set %[ret]
+            : [ret] "=r" (-> usize),
+        );
+    }
+
+    fn threadEntry(raw_thread: usize) callconv(.c) void {
+        const td: *CoopThread = @ptrFromInt(raw_thread);
+        if (comptime use_self_hosted_tls) {
+            if (td.tls_address != 0) {
+                __wasm_init_tls(@ptrFromInt(td.tls_address));
+            }
+        }
+        td.tid = p3.threadIndex();
+        td.call_back(td.raw_ptr);
+        // Release any wasm64 task-context slot acquired during this thread's lifetime.
+        p3.taskContextSet(null);
+
+        switch (td.state) {
+            .running => {
+                td.state = .completed;
+                td.join_futex = 1;
+                // Wake joiner without yielding so our shadow stack stays live until we return.
+                _ = p3.futexWake(&td.join_futex, 1, false);
+            },
+            .detached => {
+                drainDeferredFrees();
+                td.next_deferred = deferred_free_head;
+                deferred_free_head = td;
+            },
+            .completed => unreachable,
+        }
+    }
+
+    fn spawn(config: std.Thread.SpawnConfig, comptime f: anytype, args: anytype) SpawnError!Wasip3ThreadImpl {
+        drainDeferredFrees();
+        const allocator = config.allocator orelse std.heap.wasm_allocator;
+
+        const Wrapper = struct {
+            args: @TypeOf(args),
+            fn entry(ptr: usize) void {
+                const w: *@This() = @ptrFromInt(ptr);
+                const bad_fn_ret = "expected return type of startFn to be 'u8', 'noreturn', 'void', or '!void'";
+                switch (@typeInfo(@typeInfo(@TypeOf(f)).@"fn".return_type.?)) {
+                    .noreturn, .void => {
+                        @call(.auto, f, w.args);
+                    },
+                    .int => |info| {
+                        if (info.bits != 8) {
+                            @compileError(bad_fn_ret);
+                        }
+                        _ = @call(.auto, f, w.args);
+                    },
+                    .error_union => |info| {
+                        if (info.payload != void) {
+                            @compileError(bad_fn_ret);
+                        }
+                        @call(.auto, f, w.args) catch |err| {
+                            std.debug.print("error: {s}\n", .{@errorName(err)});
+                            if (@errorReturnTrace()) |trace| {
+                                std.debug.dumpErrorReturnTrace(trace);
+                            }
+                        };
+                    },
+                    else => {
+                        @compileError(bad_fn_ret);
+                    },
+                }
+            }
+        };
+
+        const shadow_stack_len = std.mem.alignForward(
+            usize,
+            @max(config.stack_size, 16 * 1024) + p3.ShadowStack.canary_size,
+            16,
+        );
+
+        var bytes: usize = shadow_stack_len;
+
+        var tls_offset: usize = 0;
+        var tls_align: usize = 1;
+        var has_tls_block = false;
+        if (comptime use_self_hosted_tls) {
+            const tls_sz = __tls_size();
+            if (tls_sz > 0) {
+                tls_align = @max(__tls_align(), 1);
+                tls_offset = bytes;
+                // Over-allocate by `tls_align - 1` so runtime alignment stays inside the slice even if `tls_align > 16`.
+                bytes += tls_sz + (tls_align - 1);
+                has_tls_block = true;
+            }
+        }
+
+        const wrapper_align = @alignOf(Wrapper);
+        const wrapper_offset = bytes;
+        // Over-allocate by `wrapper_align - 1` so runtime alignment stays inside the slice even if `wrapper_align > 16`.
+        bytes += @sizeOf(Wrapper) + (wrapper_align - 1);
+
+        bytes = std.mem.alignForward(usize, bytes, @alignOf(CoopThread));
+        const thread_offset = bytes;
+        bytes += @sizeOf(CoopThread);
+
+        bytes = std.mem.alignForward(usize, bytes, @alignOf(p3.CoopStartArgs));
+        const start_args_offset = bytes;
+        bytes += @sizeOf(p3.CoopStartArgs);
+
+        bytes = std.mem.alignForward(usize, bytes, 16);
+
+        const allocated_memory = try allocator.alignedAlloc(u8, .@"16", bytes);
+        errdefer allocator.free(allocated_memory);
+
+        var ss = p3.ShadowStack.init(allocated_memory[0..shadow_stack_len]);
+        const stack_top = ss.stack_top;
+        _ = &ss;
+
+        const start_address = @intFromPtr(allocated_memory.ptr);
+        const wrapper: *Wrapper = @ptrFromInt(std.mem.alignForward(usize, start_address + wrapper_offset, wrapper_align));
+        wrapper.* = .{ .args = args };
+
+        const td: *CoopThread = @ptrCast(@alignCast(&allocated_memory[thread_offset]));
+        td.* = .{
+            .memory = allocated_memory,
+            .shadow_stack_len = shadow_stack_len,
+            .allocator = allocator,
+            .tls_address = if (has_tls_block) std.mem.alignForward(usize, start_address + tls_offset, tls_align) else 0,
+            .raw_ptr = @intFromPtr(wrapper),
+            .call_back = &Wrapper.entry,
+        };
+
+        const start_args: *p3.CoopStartArgs = @ptrCast(@alignCast(&allocated_memory[start_args_offset]));
+        start_args.* = .{
+            .stack_top = stack_top,
+            .entry = &threadEntry,
+            .arg = @intFromPtr(td),
+        };
+
+        const tid = p3.spawnCooperativeThread(start_args);
+        if (tid < 0) {
+            return error.SystemResources;
+        }
+        td.tid = tid;
+
+        // Give the spawned cooperative thread an eager turn to start running.
+        _ = p3.threadYieldThenResume(tid);
+
+        return .{ .thread = td };
     }
 };
 
@@ -1803,7 +2077,7 @@ fn testTls() !void {
 }
 
 test "wasi thread cancel" {
-    if (builtin.single_threaded or !native_os.isWasi()) return error.SkipZigTest;
+    if (builtin.single_threaded or !native_os.isWasi() or native_os == .wasip3) return error.SkipZigTest;
 
     const S = struct {
         var ready: std.atomic.Value(u32) = .init(0);
