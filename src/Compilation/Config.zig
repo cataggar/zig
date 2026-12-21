@@ -178,7 +178,7 @@ pub fn resolve(options: Options) ResolveError!Config {
                 return error.SharedMemoryRequiresAtomicsAndBulkMemory;
             break :b false;
         }
-        if (options.any_non_single_threaded) {
+        if (options.any_non_single_threaded and target.os.tag != .wasip3) {
             if (options.shared_memory == false)
                 return error.ThreadsRequireSharedMemory;
             break :b true;

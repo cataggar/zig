@@ -922,7 +922,7 @@ pub fn parse(
 
     const cpu = comp.root_mod.resolved_target.result.cpu;
 
-    if (has_tls) {
+    if (has_tls and !wasm.hasCooperativeTls()) {
         if (!cpu.has(.wasm, .atomics))
             return diags.failParse(path, "object has TLS segment but target CPU feature atomics is disabled", .{});
         if (!cpu.has(.wasm, .bulk_memory))

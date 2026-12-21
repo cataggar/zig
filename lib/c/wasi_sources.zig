@@ -1990,8 +1990,10 @@ comptime {
         symbol(&einval_val, "__EINVAL");
         symbol(&enomem_val, "__ENOMEM");
 
-        // __errno_location.c
-        symbol(&errnoLocationImpl, "__errno_location");
+        // __errno_location.c (wasip3 exports per-thread __errno_location in wasi_coop_threads.zig)
+        if (builtin.os.tag != .wasip3) {
+            symbol(&errnoLocationImpl, "__errno_location");
+        }
 
         // math/math-builtins.c
         symbol(&fabsfImpl, "fabsf");

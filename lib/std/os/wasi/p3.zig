@@ -47,53 +47,90 @@ pub const waitable = struct {
 
 pub const subtask = struct {
     pub extern "[subtask]" fn drop(subtask: i32) void;
+    pub extern "[subtask]" fn cancel(subtask: i32) i32;
+};
+
+pub const yield_builtin = struct {
+    pub extern "[yield]" fn yield() i32;
+};
+
+/// Component Model cooperative threading (`🧵`, WASI 0.3.3) canonical built-ins.
+/// Only imported into the final Wasm module when actually referenced by reachable code.
+pub const thread_builtin = struct {
+    pub extern "[thread]" fn index() i32;
+    pub extern "[thread]" fn @"new-indirect"(func_idx: usize, arg: usize) i32;
+    pub extern "[thread]" fn @"resume-later"(tid: i32) void;
+    pub extern "[thread]" fn @"suspend"() i32;
+    pub extern "[thread]" fn @"suspend-then-resume"(tid: i32) i32;
+    pub extern "[thread]" fn @"yield-then-resume"(tid: i32) i32;
+    pub extern "[thread]" fn @"suspend-then-promote"(tid: i32) i32;
+    pub extern "[thread]" fn @"yield-then-promote"(tid: i32) i32;
+};
+
+/// Component Model per-thread context slots (always `i32` for Wasmtime 51+ compatibility
+/// on both `wasm32` and `wasm64`). Slot 0 is gated by `component-model-async`; slot 1
+/// is gated by `component-model-threading`.
+pub const context_builtin = struct {
+    pub extern "[context]" fn @"get-i32-0"() i32;
+    pub extern "[context]" fn @"set-i32-0"(val: i32) void;
+    pub extern "[context]" fn @"get-i32-1"() i32;
+    pub extern "[context]" fn @"set-i32-1"(val: i32) void;
+};
+
+pub const future_u8 = struct {
+    pub extern "[future]future<u8>" fn new() u64;
+    pub extern "[future]future<u8>" fn @"read-async"(future: i32, ptr: *u8) u32;
+    pub extern "[future]future<u8>" fn @"write-async"(future: i32, ptr: *const u8) u32;
+    pub extern "[future]future<u8>" fn @"cancel-read"(future: i32) u32;
+    pub extern "[future]future<u8>" fn @"drop-readable"(future: i32) void;
+    pub extern "[future]future<u8>" fn @"drop-writable"(future: i32) void;
 };
 
 pub const stream_u8 = struct {
     pub extern "[stream]stream<u8>" fn new() u64;
-    pub extern "[stream]stream<u8>" fn read(readable: i32, ptr: [*]u8, len: usize) usize;
-    pub extern "[stream]stream<u8>" fn write(writable: i32, ptr: [*]const u8, len: usize) usize;
+    pub extern "[stream]stream<u8>" fn @"read-async"(readable: i32, ptr: [*]u8, len: usize) usize;
+    pub extern "[stream]stream<u8>" fn @"write-async"(writable: i32, ptr: [*]const u8, len: usize) usize;
     pub extern "[stream]stream<u8>" fn @"drop-readable"(readable: i32) void;
     pub extern "[stream]stream<u8>" fn @"drop-writable"(writable: i32) void;
 };
 
 pub const stream_dir_entry = struct {
-    pub extern "[stream]wasi:filesystem/types@0.3.0#[method]descriptor.read-directory#0" fn read(readable: i32, ptr: [*]CanonDirectoryEntry, len: usize) usize;
+    pub extern "[stream]wasi:filesystem/types@0.3.0#[method]descriptor.read-directory#0" fn @"read-async"(readable: i32, ptr: [*]CanonDirectoryEntry, len: usize) usize;
     pub extern "[stream]wasi:filesystem/types@0.3.0#[method]descriptor.read-directory#0" fn @"drop-readable"(readable: i32) void;
 };
 
 pub const future_stdin = struct {
-    pub extern "[future]wasi:cli/stdin@0.3.0#read-via-stream#1" fn read(future: i32, ptr: *[2]u8) u32;
+    pub extern "[future]wasi:cli/stdin@0.3.0#read-via-stream#1" fn @"read-async"(future: i32, ptr: *[2]u8) u32;
     pub extern "[future]wasi:cli/stdin@0.3.0#read-via-stream#1" fn @"drop-readable"(future: i32) void;
 };
 
 pub const future_stdout = struct {
-    pub extern "[future]wasi:cli/stdout@0.3.0#write-via-stream#1" fn read(future: i32, ptr: *[2]u8) u32;
+    pub extern "[future]wasi:cli/stdout@0.3.0#write-via-stream#1" fn @"read-async"(future: i32, ptr: *[2]u8) u32;
     pub extern "[future]wasi:cli/stdout@0.3.0#write-via-stream#1" fn @"drop-readable"(future: i32) void;
 };
 
 pub const future_stderr = struct {
-    pub extern "[future]wasi:cli/stderr@0.3.0#write-via-stream#1" fn read(future: i32, ptr: *[2]u8) u32;
+    pub extern "[future]wasi:cli/stderr@0.3.0#write-via-stream#1" fn @"read-async"(future: i32, ptr: *[2]u8) u32;
     pub extern "[future]wasi:cli/stderr@0.3.0#write-via-stream#1" fn @"drop-readable"(future: i32) void;
 };
 
 pub const future_fs_read = struct {
-    pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.read-via-stream#1" fn read(future: i32, ptr: *[20]u8) u32;
+    pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.read-via-stream#1" fn @"read-async"(future: i32, ptr: *[20]u8) u32;
     pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.read-via-stream#1" fn @"drop-readable"(future: i32) void;
 };
 
 pub const future_fs_write = struct {
-    pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.write-via-stream#1" fn read(future: i32, ptr: *[20]u8) u32;
+    pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.write-via-stream#1" fn @"read-async"(future: i32, ptr: *[20]u8) u32;
     pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.write-via-stream#1" fn @"drop-readable"(future: i32) void;
 };
 
 pub const future_fs_append = struct {
-    pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.append-via-stream#1" fn read(future: i32, ptr: *[20]u8) u32;
+    pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.append-via-stream#1" fn @"read-async"(future: i32, ptr: *[20]u8) u32;
     pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.append-via-stream#1" fn @"drop-readable"(future: i32) void;
 };
 
 pub const future_fs_readdir = struct {
-    pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.read-directory#1" fn read(future: i32, ptr: *[20]u8) u32;
+    pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.read-directory#1" fn @"read-async"(future: i32, ptr: *[20]u8) u32;
     pub extern "[future]wasi:filesystem/types@0.3.0#[method]descriptor.read-directory#1" fn @"drop-readable"(future: i32) void;
 };
 
@@ -553,6 +590,657 @@ pub const TaskContext = struct {
     }
 };
 
+const save_tls_across_suspend = builtin.os.tag == .wasip3 and
+    !builtin.single_threaded and
+    builtin.zig_backend == .stage2_wasm;
+
+/// Invokes a 0-argument blocking/yielding canonical built-in while preserving
+/// `__stack_pointer` (and `__tls_base` on self-hosted multi-threaded builds) on
+/// the per-thread Wasm operand stack so restoring them never touches linear memory.
+inline fn callSuspend0(comptime raw_fn: *const fn () callconv(.c) i32) i32 {
+    if (comptime builtin.os.tag != .wasip3) return 0;
+    if (comptime save_tls_across_suspend) {
+        return asm volatile (switch (builtin.cpu.arch) {
+                .wasm32 =>
+                \\.globaltype __stack_pointer, i32
+                \\.globaltype __tls_base, i32
+                \\global.get __stack_pointer
+                \\global.get __tls_base
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __tls_base
+                \\global.set __stack_pointer
+                ,
+                .wasm64 =>
+                \\.globaltype __stack_pointer, i64
+                \\.globaltype __tls_base, i64
+                \\global.get __stack_pointer
+                \\global.get __tls_base
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __tls_base
+                \\global.set __stack_pointer
+                ,
+                else => unreachable,
+            }
+            : [out] "=r" (-> i32),
+            : [raw] "X" (raw_fn),
+            : .{ .memory = true });
+    } else {
+        return asm volatile (switch (builtin.cpu.arch) {
+                .wasm32 =>
+                \\.globaltype __stack_pointer, i32
+                \\global.get __stack_pointer
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __stack_pointer
+                ,
+                .wasm64 =>
+                \\.globaltype __stack_pointer, i64
+                \\global.get __stack_pointer
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __stack_pointer
+                ,
+                else => unreachable,
+            }
+            : [out] "=r" (-> i32),
+            : [raw] "X" (raw_fn),
+            : .{ .memory = true });
+    }
+}
+
+/// Invokes a 1-argument `(i32) -> i32` blocking/yielding canonical built-in while
+/// preserving `__stack_pointer` (and `__tls_base` when active) on the Wasm operand stack.
+inline fn callSuspend1(comptime raw_fn: *const fn (i32) callconv(.c) i32, arg0: i32) i32 {
+    if (comptime builtin.os.tag != .wasip3) return 0;
+    if (comptime save_tls_across_suspend) {
+        return asm volatile (switch (builtin.cpu.arch) {
+                .wasm32 =>
+                \\.globaltype __stack_pointer, i32
+                \\.globaltype __tls_base, i32
+                \\global.get __stack_pointer
+                \\global.get __tls_base
+                \\local.get %[a0]
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __tls_base
+                \\global.set __stack_pointer
+                ,
+                .wasm64 =>
+                \\.globaltype __stack_pointer, i64
+                \\.globaltype __tls_base, i64
+                \\global.get __stack_pointer
+                \\global.get __tls_base
+                \\local.get %[a0]
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __tls_base
+                \\global.set __stack_pointer
+                ,
+                else => unreachable,
+            }
+            : [out] "=r" (-> i32),
+            : [a0] "r" (arg0),
+              [raw] "X" (raw_fn),
+            : .{ .memory = true });
+    } else {
+        return asm volatile (switch (builtin.cpu.arch) {
+                .wasm32 =>
+                \\.globaltype __stack_pointer, i32
+                \\global.get __stack_pointer
+                \\local.get %[a0]
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __stack_pointer
+                ,
+                .wasm64 =>
+                \\.globaltype __stack_pointer, i64
+                \\global.get __stack_pointer
+                \\local.get %[a0]
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __stack_pointer
+                ,
+                else => unreachable,
+            }
+            : [out] "=r" (-> i32),
+            : [a0] "r" (arg0),
+              [raw] "X" (raw_fn),
+            : .{ .memory = true });
+    }
+}
+
+/// Calls `waitable-set.wait` while preserving `__stack_pointer` (and `__tls_base`)
+/// on the per-thread Wasm operand stack across suspension.
+pub noinline fn waitableSetWait(ws: i32, payload_ptr: *[2]i32) i32 {
+    if (comptime builtin.os.tag != .wasip3) return 0;
+    if (comptime save_tls_across_suspend) {
+        return asm volatile (switch (builtin.cpu.arch) {
+                .wasm32 =>
+                \\.globaltype __stack_pointer, i32
+                \\.globaltype __tls_base, i32
+                \\global.get __stack_pointer
+                \\global.get __tls_base
+                \\local.get %[ws]
+                \\local.get %[payload]
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __tls_base
+                \\global.set __stack_pointer
+                ,
+                .wasm64 =>
+                \\.globaltype __stack_pointer, i64
+                \\.globaltype __tls_base, i64
+                \\global.get __stack_pointer
+                \\global.get __tls_base
+                \\local.get %[ws]
+                \\local.get %[payload]
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __tls_base
+                \\global.set __stack_pointer
+                ,
+                else => unreachable,
+            }
+            : [out] "=r" (-> i32),
+            : [ws] "r" (ws),
+              [payload] "r" (payload_ptr),
+              [raw] "X" (&waitable_set.wait),
+            : .{ .memory = true });
+    } else {
+        return asm volatile (switch (builtin.cpu.arch) {
+                .wasm32 =>
+                \\.globaltype __stack_pointer, i32
+                \\global.get __stack_pointer
+                \\local.get %[ws]
+                \\local.get %[payload]
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __stack_pointer
+                ,
+                .wasm64 =>
+                \\.globaltype __stack_pointer, i64
+                \\global.get __stack_pointer
+                \\local.get %[ws]
+                \\local.get %[payload]
+                \\call %[raw]
+                \\local.set %[out]
+                \\global.set __stack_pointer
+                ,
+                else => unreachable,
+            }
+            : [out] "=r" (-> i32),
+            : [ws] "r" (ws),
+              [payload] "r" (payload_ptr),
+              [raw] "X" (&waitable_set.wait),
+            : .{ .memory = true });
+    }
+}
+
+pub noinline fn subtaskCancel(subtask_handle: i32) i32 {
+    return callSuspend1(&subtask.cancel, subtask_handle);
+}
+
+pub noinline fn threadYield() i32 {
+    return callSuspend0(&yield_builtin.yield);
+}
+
+pub inline fn threadIndex() i32 {
+    if (comptime builtin.os.tag != .wasip3) return 0;
+    return thread_builtin.index();
+}
+
+pub inline fn threadResumeLater(tid: i32) void {
+    if (comptime builtin.os.tag != .wasip3) return;
+    thread_builtin.@"resume-later"(tid);
+}
+
+pub noinline fn threadSuspend() i32 {
+    return callSuspend0(&thread_builtin.@"suspend");
+}
+
+/// Permanently parks an exited thread without touching linear memory again.
+pub noinline fn threadParkForever() noreturn {
+    if (comptime builtin.os.tag != .wasip3) @trap();
+    while (true) {
+        asm volatile (
+            \\call %[raw]
+            \\drop
+            :
+            : [raw] "X" (&thread_builtin.@"suspend"),
+            : .{ .memory = true });
+    }
+}
+
+pub noinline fn threadSuspendThenResume(tid: i32) i32 {
+    return callSuspend1(&thread_builtin.@"suspend-then-resume", tid);
+}
+
+pub noinline fn threadYieldThenResume(tid: i32) i32 {
+    return callSuspend1(&thread_builtin.@"yield-then-resume", tid);
+}
+
+pub noinline fn threadSuspendThenPromote(tid: i32) i32 {
+    return callSuspend1(&thread_builtin.@"suspend-then-promote", tid);
+}
+
+pub noinline fn threadYieldThenPromote(tid: i32) i32 {
+    return callSuspend1(&thread_builtin.@"yield-then-promote", tid);
+}
+
+pub inline fn contextGet0() i32 {
+    if (comptime builtin.os.tag != .wasip3) return 0;
+    return context_builtin.@"get-i32-0"();
+}
+
+pub inline fn contextSet0(val: i32) void {
+    if (comptime builtin.os.tag != .wasip3) return;
+    context_builtin.@"set-i32-0"(val);
+}
+
+pub inline fn contextGet1() i32 {
+    if (comptime builtin.os.tag != .wasip3) return 0;
+    return context_builtin.@"get-i32-1"();
+}
+
+pub inline fn contextSet1(val: i32) void {
+    if (comptime builtin.os.tag != .wasip3) return;
+    context_builtin.@"set-i32-1"(val);
+}
+
+/// Gets the Component Model task-local context pointer (`__wasilibc_task_context_get`
+/// semantics, per WebAssembly/wasi-libc#884), backed by `context` slot 0.
+pub fn taskContextGet() ?*anyopaque {
+    if (comptime builtin.os.tag != .wasip3) return globalState().task_context_main;
+    const raw = contextGet0();
+    if (raw == 0) return null;
+    if (comptime @sizeOf(usize) == 4) {
+        return @ptrFromInt(@as(usize, @as(u32, @bitCast(raw))));
+    }
+    const idx: usize = @intCast(raw - 1);
+    const s = globalState();
+    if (idx < s.task_context_slots.len) return s.task_context_slots[idx];
+    const ext_idx = idx - s.task_context_slots.len;
+    if (ext_idx < s.task_context_ext_len) return s.task_context_ext_slots.?[ext_idx];
+    return null;
+}
+
+/// Sets the Component Model task-local context pointer (`__wasilibc_task_context_set`
+/// semantics, per WebAssembly/wasi-libc#884), backed by `context` slot 0.
+/// On `wasm64`, maps 64-bit pointers through an inline 64-slot table backed by a
+/// dynamically growing overflow table so live tasks never alias a shared slot.
+pub fn taskContextSet(ctx: ?*anyopaque) void {
+    if (comptime builtin.os.tag != .wasip3) {
+        globalState().task_context_main = ctx;
+        return;
+    }
+    if (comptime @sizeOf(usize) == 4) {
+        const raw: i32 = @bitCast(@as(u32, @truncate(@intFromPtr(ctx))));
+        contextSet0(raw);
+        return;
+    }
+    const s = globalState();
+    const slot_id = contextGet0();
+    if (ctx == null) {
+        if (slot_id > 0) {
+            const idx: usize = @intCast(slot_id - 1);
+            if (idx < s.task_context_slots.len) {
+                s.task_context_slots[idx] = null;
+                s.task_context_used[idx] = false;
+            } else {
+                const ext_idx = idx - s.task_context_slots.len;
+                if (ext_idx < s.task_context_ext_len) {
+                    s.task_context_ext_slots.?[ext_idx] = null;
+                    s.task_context_ext_used.?[ext_idx] = false;
+                }
+            }
+            contextSet0(0);
+        }
+        return;
+    }
+    if (slot_id > 0) {
+        const idx: usize = @intCast(slot_id - 1);
+        if (idx < s.task_context_slots.len) {
+            s.task_context_slots[idx] = ctx;
+            return;
+        }
+        const ext_idx = idx - s.task_context_slots.len;
+        if (ext_idx < s.task_context_ext_len) {
+            s.task_context_ext_slots.?[ext_idx] = ctx;
+            return;
+        }
+    }
+    for (&s.task_context_used, 0..) |*used, i| {
+        if (!used.*) {
+            used.* = true;
+            s.task_context_slots[i] = ctx;
+            contextSet0(@intCast(i + 1));
+            return;
+        }
+    }
+    for (0..s.task_context_ext_len) |i| {
+        if (!s.task_context_ext_used.?[i]) {
+            s.task_context_ext_used.?[i] = true;
+            s.task_context_ext_slots.?[i] = ctx;
+            contextSet0(@intCast(s.task_context_slots.len + i + 1));
+            return;
+        }
+    }
+    const old_len = s.task_context_ext_len;
+    const new_len: usize = if (old_len == 0) 64 else old_len * 2;
+    const new_slots = std.heap.wasm_allocator.alloc(?*anyopaque, new_len) catch @panic("wasip3 task context OOM");
+    const new_used = std.heap.wasm_allocator.alloc(bool, new_len) catch @panic("wasip3 task context OOM");
+    @memset(new_slots, null);
+    @memset(new_used, false);
+    if (old_len > 0) {
+        @memcpy(new_slots[0..old_len], s.task_context_ext_slots.?[0..old_len]);
+        @memcpy(new_used[0..old_len], s.task_context_ext_used.?[0..old_len]);
+        std.heap.wasm_allocator.free(s.task_context_ext_slots.?[0..old_len]);
+        std.heap.wasm_allocator.free(s.task_context_ext_used.?[0..old_len]);
+    }
+    s.task_context_ext_slots = new_slots.ptr;
+    s.task_context_ext_used = new_used.ptr;
+    s.task_context_ext_len = new_len;
+    new_used[old_len] = true;
+    new_slots[old_len] = ctx;
+    contextSet0(@intCast(s.task_context_slots.len + old_len + 1));
+}
+
+/// Arguments passed to `spawnCooperativeThread` and placed on the child's shadow stack.
+/// `stack_top` MUST remain at byte offset 0 because `coopThreadTrampoline` loads it directly.
+pub const CoopStartArgs = extern struct {
+    stack_top: usize,
+    entry: *const fn (usize) callconv(.c) void,
+    arg: usize,
+};
+
+fn coopThreadDispatch(args: *CoopStartArgs) callconv(.c) void {
+    const entry = args.entry;
+    const arg = args.arg;
+    entry(arg);
+}
+
+noinline fn coopThreadTrampoline(_: usize) callconv(.naked) void {
+    if (comptime builtin.os.tag != .wasip3) unreachable;
+    asm volatile (switch (builtin.cpu.arch) {
+            .wasm32 =>
+            \\.globaltype __stack_pointer, i32
+            \\local.get 0
+            \\i32.load 0
+            \\global.set __stack_pointer
+            \\local.get 0
+            \\call %[dispatch]
+            \\return
+            ,
+            .wasm64 =>
+            \\.globaltype __stack_pointer, i64
+            \\local.get 0
+            \\i64.load 0
+            \\global.set __stack_pointer
+            \\local.get 0
+            \\call %[dispatch]
+            \\return
+            ,
+            else => unreachable,
+        }
+        :
+        : [dispatch] "X" (&coopThreadDispatch),
+    );
+}
+
+/// Creates a new suspended WASI 0.3.3 cooperative thread that switches to
+/// `args.stack_top` before invoking `args.entry(args.arg)`. Returns the new
+/// thread index (`>= 0`), or `-1` on resource exhaustion (component-model#760).
+pub fn spawnCooperativeThread(args: *CoopStartArgs) i32 {
+    if (comptime builtin.os.tag != .wasip3) return -1;
+    std.debug.assert((args.stack_top & 0xf) == 0);
+    // Lazily activate per-FD cooperative locking only once a second thread is
+    // actually spawned so single-threaded builds keep zero `🧵` imports.
+    const s = globalState();
+    if (s.fd_lock_wait_fn == null) {
+        s.fd_lock_wait_fn = &futexWait;
+        s.fd_lock_wake_fn = &futexWake;
+    }
+    return thread_builtin.@"new-indirect"(@intFromPtr(&coopThreadTrampoline), @intFromPtr(args));
+}
+
+// ============================================================================
+// Shared Cooperative Futex (Indefinite + Timed)
+// ============================================================================
+
+pub const futex_bucket_count: usize = 64;
+
+pub const WaitNode = extern struct {
+    kind: u32 = 0, // 0 = tid (indefinite), 1 = future (timed)
+    tid_or_future: i32 = 0,
+    woken: bool = false,
+    addr: usize = 0,
+    prev: ?*WaitNode = null,
+    next: ?*WaitNode = null,
+};
+
+pub const FutexWaitResult = enum(u8) {
+    ok,
+    again,
+    timedout,
+};
+
+fn futexBucketIndex(addr: usize) usize {
+    const h: u32 = @truncate((addr >> 2) *% 0x9E3779B1);
+    return @intCast(h >> (32 - @ctz(@as(u32, futex_bucket_count))));
+}
+
+fn waitlistPushBack(head: *?*WaitNode, node: *WaitNode) void {
+    node.next = null;
+    node.woken = false;
+    if (head.*) |first| {
+        var tail = first;
+        while (tail.next) |n| tail = n;
+        tail.next = node;
+        node.prev = tail;
+    } else {
+        node.prev = null;
+        head.* = node;
+    }
+}
+
+fn waitlistRemove(head: *?*WaitNode, node: *WaitNode) void {
+    if (node.prev) |p| {
+        p.next = node.next;
+    } else if (head.* == node) {
+        head.* = node.next;
+    }
+    if (node.next) |n| {
+        n.prev = node.prev;
+    }
+    node.prev = null;
+    node.next = null;
+}
+
+fn startClockWait(clock_id: wasi.clockid_t, timeout_ns: u64, is_abstime: bool) i32 {
+    if (is_abstime and clock_id == .MONOTONIC) {
+        return @"wait-until"(timeout_ns);
+    }
+    if (is_abstime and clock_id == .REALTIME) {
+        var now: CanonInstant = .{ .seconds = 0, .nanoseconds = 0 };
+        system_clock.now(&now);
+        const now_sec: u64 = if (now.seconds < 0) 0 else @intCast(now.seconds);
+        const now_ns: u64 = now_sec *| std.time.ns_per_s +| @as(u64, now.nanoseconds);
+        const delta_ns: u64 = if (timeout_ns <= now_ns) 0 else timeout_ns - now_ns;
+        return @"wait-for"(delta_ns);
+    }
+    return @"wait-for"(timeout_ns);
+}
+
+/// Suspends the calling cooperative thread if `addr.* == expect`, until woken
+/// by `futexWake(addr, ...)`. Uses stack-allocated nodes (cannot OOM).
+pub fn futexWait(addr: *const u32, expect: u32) FutexWaitResult {
+    if (@atomicLoad(u32, addr, .acquire) != expect) return .again;
+    if (comptime builtin.os.tag != .wasip3) return .ok;
+
+    const bucket = &globalState().futex_buckets[futexBucketIndex(@intFromPtr(addr))];
+    var node: WaitNode = .{
+        .kind = 0,
+        .tid_or_future = threadIndex(),
+        .woken = false,
+        .addr = @intFromPtr(addr),
+    };
+    waitlistPushBack(bucket, &node);
+    _ = threadSuspend();
+    if (!node.woken) {
+        waitlistRemove(bucket, &node);
+    }
+    return .ok;
+}
+
+/// Suspends the calling cooperative thread if `addr.* == expect`, racing a
+/// `futexWake` notification against a clock deadline.
+pub fn futexTimedWait(
+    addr: *const u32,
+    expect: u32,
+    clock_id: wasi.clockid_t,
+    timeout_ns: u64,
+    is_abstime: bool,
+) FutexWaitResult {
+    if (@atomicLoad(u32, addr, .acquire) != expect) return .again;
+    if (comptime builtin.os.tag != .wasip3) return .timedout;
+
+    if (is_abstime and clock_id == .REALTIME) {
+        var now: CanonInstant = .{ .seconds = 0, .nanoseconds = 0 };
+        system_clock.now(&now);
+        const now_sec: u64 = if (now.seconds < 0) 0 else @intCast(now.seconds);
+        const now_ns: u64 = now_sec *| std.time.ns_per_s +| @as(u64, now.nanoseconds);
+        if (timeout_ns <= now_ns) return .timedout;
+    }
+
+    const callstatus = startClockWait(clock_id, timeout_ns, is_abstime);
+    const ustatus: u32 = @bitCast(callstatus);
+    if ((ustatus & 0xf) == 2) return .timedout; // already returned
+    const clock_subtask: i32 = @intCast(ustatus >> 4);
+
+    const pair = future_u8.new();
+    const rx: i32 = @bitCast(@as(u32, @truncate(pair)));
+    const tx: i32 = @bitCast(@as(u32, @truncate(pair >> 32)));
+    var rx_byte: u8 = 0;
+    const read_rc = future_u8.@"read-async"(rx, &rx_byte);
+    if (read_rc != BLOCKED) {
+        _ = subtaskCancel(clock_subtask);
+        subtask.drop(clock_subtask);
+        future_u8.@"drop-readable"(rx);
+        future_u8.@"drop-writable"(tx);
+        return .ok;
+    }
+
+    const bucket = &globalState().futex_buckets[futexBucketIndex(@intFromPtr(addr))];
+    var node: WaitNode = .{
+        .kind = 1,
+        .tid_or_future = tx,
+        .woken = false,
+        .addr = @intFromPtr(addr),
+    };
+    waitlistPushBack(bucket, &node);
+
+    const ws = waitable_set.new();
+    waitable.join(rx, ws);
+    waitable.join(clock_subtask, ws);
+
+    var payload: [2]i32 = .{ 0, 0 };
+    var event_code: i32 = 0;
+    while (true) {
+        event_code = waitableSetWait(ws, &payload);
+        if (event_code == @backingInt(EventCode.subtask) and payload[0] == clock_subtask and (@as(u32, @bitCast(payload[1])) & 0xf) == 2) {
+            break;
+        }
+        if (event_code == @backingInt(EventCode.future_read) and payload[0] == rx) {
+            break;
+        }
+    }
+
+    waitable.join(rx, 0);
+    waitable.join(clock_subtask, 0);
+
+    if (event_code == @backingInt(EventCode.subtask)) {
+        const cancel_rc = future_u8.@"cancel-read"(rx);
+        if ((cancel_rc & 0xf) == 0) {
+            // Waker completed the future concurrently before cancellation.
+            node.woken = true;
+        }
+    } else {
+        _ = subtaskCancel(clock_subtask);
+    }
+
+    subtask.drop(clock_subtask);
+    future_u8.@"drop-readable"(rx);
+    waitable_set.drop(ws);
+
+    if (!node.woken) {
+        waitlistRemove(bucket, &node);
+        // Writable future end cannot be dropped without writing or observing DROPPED.
+        const dummy: u8 = 0;
+        _ = future_u8.@"write-async"(tx, &dummy);
+    }
+    future_u8.@"drop-writable"(tx);
+
+    return if (node.woken) .ok else .timedout;
+}
+
+/// Wakes up to `max_waiters` cooperative threads waiting on `addr` in FIFO order.
+/// When `yield_to_last` is true and the final woken waiter is an indefinite waiter,
+/// transfers control directly to it via `thread.yield-then-resume`.
+pub fn futexWake(addr: *const u32, max_waiters: u32, yield_to_last: bool) u32 {
+    if (max_waiters == 0) return 0;
+    const bucket = &globalState().futex_buckets[futexBucketIndex(@intFromPtr(addr))];
+    const target_addr = @intFromPtr(addr);
+
+    // Dequeue matching waiters up front so a woken thread re-enqueueing itself
+    // cannot be observed during this wake call.
+    var to_wake_head: ?*WaitNode = null;
+    var to_wake_tail: ?*WaitNode = null;
+    var remaining = max_waiters;
+    var cur = bucket.*;
+    while (remaining > 0 and cur != null) {
+        const node = cur.?;
+        cur = node.next;
+        if (node.addr == target_addr) {
+            waitlistRemove(bucket, node);
+            node.woken = true;
+            node.prev = to_wake_tail;
+            node.next = null;
+            if (to_wake_tail) |t| {
+                t.next = node;
+            } else {
+                to_wake_head = node;
+            }
+            to_wake_tail = node;
+            remaining -= 1;
+        }
+    }
+
+    var woken: u32 = 0;
+    var wake_cur = to_wake_head;
+    while (wake_cur) |node| {
+        const next = node.next;
+        node.prev = null;
+        node.next = null;
+        if (comptime builtin.os.tag == .wasip3) {
+            if (node.kind == 0) {
+                if (next == null and yield_to_last) {
+                    _ = threadYieldThenResume(node.tid_or_future);
+                } else {
+                    threadResumeLater(node.tid_or_future);
+                }
+            } else {
+                const dummy: u8 = 0;
+                _ = future_u8.@"write-async"(node.tid_or_future, &dummy);
+            }
+        }
+        woken += 1;
+        wake_cur = next;
+    }
+    return woken;
+}
+
 fn acquireWaitableSet() i32 {
     if (getActiveTask()) |task| {
         if (task.waitable_set) |ws| return ws;
@@ -568,18 +1256,26 @@ fn acquireWaitableSet() i32 {
 }
 
 fn waitReady(waitable_handle: i32) u32 {
-    const ws = acquireWaitableSet();
+    const active_task = getActiveTask();
+    const ws = if (active_task != null)
+        acquireWaitableSet()
+    else if (builtin.os.tag == .wasip3)
+        waitable_set.new()
+    else
+        1;
+    defer if (active_task == null and builtin.os.tag == .wasip3) waitable_set.drop(ws);
+
     waitable.join(waitable_handle, ws);
     var payload: [2]i32 = .{ 0, 0 };
     while (true) {
         var event_code: i32 = 0;
-        if (getActiveTask()) |task| {
+        if (active_task) |task| {
             task.waitable_set = ws;
             task.suspendTask();
             defer task.resumeTask();
-            event_code = waitable_set.wait(ws, &payload);
+            event_code = waitableSetWait(ws, &payload);
         } else {
-            event_code = waitable_set.wait(ws, &payload);
+            event_code = waitableSetWait(ws, &payload);
         }
         if (event_code != 0 and payload[0] == waitable_handle) break;
     }
@@ -592,11 +1288,19 @@ pub fn awaitAsyncCall(callstatus: i32) void {
     const state = ustatus & 0xf;
     const subtask_handle: i32 = @intCast(ustatus >> 4);
     if (state != 2) { // 2 == RETURNED
-        const ws = acquireWaitableSet();
+        const active_task = getActiveTask();
+        const ws = if (active_task != null)
+            acquireWaitableSet()
+        else if (builtin.os.tag == .wasip3)
+            waitable_set.new()
+        else
+            1;
+        defer if (active_task == null and builtin.os.tag == .wasip3) waitable_set.drop(ws);
+
         waitable.join(subtask_handle, ws);
         var payload: [2]i32 = .{ 0, 0 };
         while (true) {
-            if (getActiveTask()) |task| {
+            if (active_task) |task| {
                 task.subtask = subtask_handle;
                 task.waitable_set = ws;
                 task.suspendTask();
@@ -604,9 +1308,9 @@ pub fn awaitAsyncCall(callstatus: i32) void {
                     task.resumeTask();
                     task.subtask = null;
                 }
-                _ = waitable_set.wait(ws, &payload);
+                _ = waitableSetWait(ws, &payload);
             } else {
-                _ = waitable_set.wait(ws, &payload);
+                _ = waitableSetWait(ws, &payload);
             }
             if (payload[0] == subtask_handle and (@as(u32, @bitCast(payload[1])) & 0xf) == 2) break;
         }
@@ -926,7 +1630,7 @@ pub fn packSymlinkAtParams(
 }
 
 fn freeGuestSlice(ptr: [*]u8, len: usize) void {
-    if (comptime builtin.cpu.arch.isWasm() and builtin.single_threaded) {
+    if (comptime builtin.cpu.arch.isWasm() and (builtin.single_threaded or builtin.os.tag == .wasip3)) {
         if (len > 0) {
             std.heap.wasm_allocator.free(ptr[0..len]);
         }
@@ -939,7 +1643,7 @@ fn writeStreamU8Iovs(tx: i32, iovs: [*]const wasi.ciovec_t, iovs_len: usize) usi
         const iov = iovs[i];
         var off: usize = 0;
         while (off < iov.len) {
-            var rc = stream_u8.write(tx, iov.base + off, iov.len - off);
+            var rc = stream_u8.@"write-async"(tx, iov.base + off, iov.len - off);
             if (@as(u32, @truncate(rc)) == BLOCKED) {
                 rc = waitReady(tx);
             }
@@ -957,7 +1661,7 @@ fn writeStreamU8Iovs(tx: i32, iovs: [*]const wasi.ciovec_t, iovs_len: usize) usi
 
 fn awaitCliFuture(comptime Fut: type, fut_handle: i32) wasi.errno_t {
     var fut_ret: [2]u8 align(4) = @splat(0);
-    var frc = Fut.read(fut_handle, &fut_ret);
+    var frc = Fut.@"read-async"(fut_handle, &fut_ret);
     if (frc == BLOCKED) {
         frc = waitReady(fut_handle);
     }
@@ -968,7 +1672,7 @@ fn awaitCliFuture(comptime Fut: type, fut_handle: i32) wasi.errno_t {
 
 fn awaitFsFuture(comptime Fut: type, fut_handle: i32) wasi.errno_t {
     var fut_ret: [20]u8 align(4) = @splat(0);
-    var frc = Fut.read(fut_handle, &fut_ret);
+    var frc = Fut.@"read-async"(fut_handle, &fut_ret);
     if (frc == BLOCKED) {
         frc = waitReady(fut_handle);
     }
@@ -993,6 +1697,7 @@ const FdEntry = extern struct {
     read_stream: i32 = -1,
     read_fut: i32 = -1,
     read_stream_offset: u64 = 0,
+    lock: u32 = 0,
 };
 
 pub const State = extern struct {
@@ -1005,6 +1710,15 @@ pub const State = extern struct {
     env_initialized: bool = false,
     active_task: ?*TaskContext = null,
     root_waitable_set: i32 = -1,
+    futex_buckets: [futex_bucket_count]?*WaitNode = @splat(null),
+    task_context_main: ?*anyopaque = null,
+    task_context_slots: [64]?*anyopaque = @splat(null),
+    task_context_used: [64]bool = @splat(false),
+    task_context_ext_slots: ?[*]?*anyopaque = null,
+    task_context_ext_used: ?[*]bool = null,
+    task_context_ext_len: usize = 0,
+    fd_lock_wait_fn: ?*const fn (*const u32, u32) FutexWaitResult = null,
+    fd_lock_wake_fn: ?*const fn (*const u32, u32, bool) u32 = null,
 };
 
 pub var local_state: State = .{};
@@ -1049,6 +1763,56 @@ fn getFdEntry(fd: wasi.fd_t) ?*FdEntry {
     const s = globalState();
     if (!s.fd_table[idx].in_use) return null;
     return &s.fd_table[idx];
+}
+
+fn lockFdEntry(entry: *FdEntry) void {
+    const wait_fn = globalState().fd_lock_wait_fn orelse return;
+    if (entry.lock == 0) {
+        entry.lock = 1;
+        return;
+    }
+    while (true) {
+        if (entry.lock == 0) {
+            // Preserve contended state (2) on slow-path acquire so any remaining
+            // queued waiters are woken when this thread unlocks.
+            entry.lock = 2;
+            return;
+        }
+        entry.lock = 2;
+        _ = wait_fn(&entry.lock, 2);
+    }
+}
+
+fn unlockFdEntry(entry: *FdEntry) void {
+    const wake_fn = globalState().fd_lock_wake_fn orelse return;
+    const prev = entry.lock;
+    entry.lock = 0;
+    if (prev == 2) {
+        _ = wake_fn(&entry.lock, 1, false);
+    }
+}
+
+fn lockFd(fd: wasi.fd_t) ?*FdEntry {
+    const entry = getFdEntry(fd) orelse return null;
+    lockFdEntry(entry);
+    if (!entry.in_use) {
+        unlockFdEntry(entry);
+        return null;
+    }
+    return entry;
+}
+
+fn clearFdEntryFields(entry: *FdEntry) void {
+    entry.in_use = false;
+    entry.is_preopen = false;
+    entry.append = false;
+    entry.handle = -1;
+    entry.position = 0;
+    entry.preopen_name_ptr = undefined;
+    entry.preopen_name_len = 0;
+    entry.read_stream = -1;
+    entry.read_fut = -1;
+    entry.read_stream_offset = 0;
 }
 
 fn dropFuture(comptime Fut: type, fut_handle: i32) void {
@@ -1293,11 +2057,12 @@ pub fn fd_allocate(fd: wasi.fd_t, offset: wasi.filesize_t, len: wasi.filesize_t)
 pub fn fd_close(fd: wasi.fd_t) callconv(.c) wasi.errno_t {
     if (fd < 0) return .BADF;
     if (fd <= 2) return .SUCCESS;
-    const entry = getFdEntry(fd) orelse return .BADF;
+    const entry = lockFd(fd) orelse return .BADF;
+    defer unlockFdEntry(entry);
     dropReadStream(entry);
     if (!entry.is_preopen) {
         @"[resource-drop]descriptor"(entry.handle);
-        entry.* = .{};
+        clearFdEntryFields(entry);
     }
     return .SUCCESS;
 }
@@ -1405,7 +2170,8 @@ pub fn fd_filestat_get(fd: wasi.fd_t, buf: *wasi.filestat_t) callconv(.c) wasi.e
 }
 
 pub fn fd_filestat_set_size(fd: wasi.fd_t, st_size: wasi.filesize_t) callconv(.c) wasi.errno_t {
-    const entry = getFdEntry(fd) orelse return .BADF;
+    const entry = lockFd(fd) orelse return .BADF;
+    defer unlockFdEntry(entry);
     invalidateAllReadStreams();
     var ret: [20]u8 align(4) = @splat(0);
     awaitAsyncCall(@"[method]descriptor.set-size"(entry.handle, st_size, &ret));
@@ -1450,7 +2216,7 @@ pub fn fd_pread(
 
         var off: usize = 0;
         while (off < iov.len) {
-            var rc = stream_u8.read(rx, iov.base + off, iov.len - off);
+            var rc = stream_u8.@"read-async"(rx, iov.base + off, iov.len - off);
             if (@as(u32, @truncate(rc)) == BLOCKED) {
                 rc = waitReady(rx);
             }
@@ -1504,16 +2270,13 @@ pub fn fd_prestat_dir_name(fd: wasi.fd_t, path: [*]u8, path_len: usize) callconv
     return .SUCCESS;
 }
 
-pub fn fd_pwrite(
-    fd: wasi.fd_t,
+fn fdPwriteLocked(
+    entry: *FdEntry,
     iovs: [*]const wasi.ciovec_t,
     iovs_len: usize,
     offset: wasi.filesize_t,
     nwritten: *usize,
-) callconv(.c) wasi.errno_t {
-    nwritten.* = 0;
-    if (fd >= 0 and fd <= 2) return .SPIPE;
-    const entry = getFdEntry(fd) orelse return .BADF;
+) wasi.errno_t {
     invalidateReadStreamsForEntry(entry);
 
     const pair = stream_u8.new();
@@ -1526,6 +2289,20 @@ pub fn fd_pwrite(
     const err = awaitFsFuture(future_fs_write, fut_handle);
     nwritten.* = written;
     return err;
+}
+
+pub fn fd_pwrite(
+    fd: wasi.fd_t,
+    iovs: [*]const wasi.ciovec_t,
+    iovs_len: usize,
+    offset: wasi.filesize_t,
+    nwritten: *usize,
+) callconv(.c) wasi.errno_t {
+    nwritten.* = 0;
+    if (fd >= 0 and fd <= 2) return .SPIPE;
+    const entry = lockFd(fd) orelse return .BADF;
+    defer unlockFdEntry(entry);
+    return fdPwriteLocked(entry, iovs, iovs_len, offset, nwritten);
 }
 
 pub fn fd_read(
@@ -1545,7 +2322,7 @@ pub fn fd_read(
             const rx = pair[0];
             const fut_handle = pair[1];
 
-            var rc = stream_u8.read(rx, iov.base, iov.len);
+            var rc = stream_u8.@"read-async"(rx, iov.base, iov.len);
             if (@as(u32, @truncate(rc)) == BLOCKED) {
                 rc = waitReady(rx);
             }
@@ -1568,7 +2345,8 @@ pub fn fd_read(
 
     if (fd == 1 or fd == 2) return .BADF;
 
-    const entry = getFdEntry(fd) orelse return .BADF;
+    const entry = lockFd(fd) orelse return .BADF;
+    defer unlockFdEntry(entry);
     if (entry.read_stream < 0 or entry.read_stream_offset != entry.position) {
         dropReadStream(entry);
         var pair: [2]i32 = .{ 0, 0 };
@@ -1586,7 +2364,7 @@ pub fn fd_read(
 
         var off: usize = 0;
         while (off < iov.len) {
-            var rc = stream_u8.read(entry.read_stream, iov.base + off, iov.len - off);
+            var rc = stream_u8.@"read-async"(entry.read_stream, iov.base + off, iov.len - off);
             if (@as(u32, @truncate(rc)) == BLOCKED) {
                 rc = waitReady(entry.read_stream);
             }
@@ -1644,7 +2422,7 @@ pub fn fd_readdir(
 
     while (true) {
         var dent: [1]CanonDirectoryEntry = undefined;
-        var rc = stream_dir_entry.read(dir_stream, &dent, 1);
+        var rc = stream_dir_entry.@"read-async"(dir_stream, &dent, 1);
         if (@as(u32, @truncate(rc)) == BLOCKED) {
             rc = waitReady(dir_stream);
         }
@@ -1726,21 +2504,35 @@ pub fn fd_renumber(from: wasi.fd_t, to: wasi.fd_t) callconv(.c) wasi.errno_t {
         _ = getFdEntry(from) orelse return .BADF;
         return .SUCCESS;
     }
-    const from_entry = getFdEntry(from) orelse return .BADF;
-    if (to < 3) return .BADF;
+    if (from < 3 or to < 3) return .BADF;
+    const from_idx: usize = @intCast(from);
     const to_idx: usize = @intCast(to);
-    if (to_idx >= max_fds) return .BADF;
+    if (from_idx >= max_fds or to_idx >= max_fds) return .BADF;
+    initPreopens();
     const s = globalState();
-    if (from_entry.is_preopen or s.fd_table[to_idx].is_preopen) return .OPNOTSUPP;
+    // Lock in index order to avoid deadlock with concurrent renumber.
+    const first_idx = @min(from_idx, to_idx);
+    const second_idx = @max(from_idx, to_idx);
+    lockFdEntry(&s.fd_table[first_idx]);
+    defer unlockFdEntry(&s.fd_table[first_idx]);
+    lockFdEntry(&s.fd_table[second_idx]);
+    defer unlockFdEntry(&s.fd_table[second_idx]);
+
+    const from_entry = &s.fd_table[from_idx];
+    const to_entry = &s.fd_table[to_idx];
+    if (!from_entry.in_use) return .BADF;
+    if (from_entry.is_preopen or to_entry.is_preopen) return .OPNOTSUPP;
 
     dropReadStream(from_entry);
-    if (s.fd_table[to_idx].in_use) {
-        dropReadStream(&s.fd_table[to_idx]);
-        @"[resource-drop]descriptor"(s.fd_table[to_idx].handle);
+    if (to_entry.in_use) {
+        dropReadStream(to_entry);
+        @"[resource-drop]descriptor"(to_entry.handle);
     }
 
-    s.fd_table[to_idx] = from_entry.*;
-    from_entry.* = .{};
+    const saved_to_lock = to_entry.lock;
+    to_entry.* = from_entry.*;
+    to_entry.lock = saved_to_lock;
+    clearFdEntryFields(from_entry);
     return .SUCCESS;
 }
 
@@ -1751,7 +2543,8 @@ pub fn fd_seek(
     newoffset: *wasi.filesize_t,
 ) callconv(.c) wasi.errno_t {
     if (fd >= 0 and fd <= 2) return .SPIPE;
-    const entry = getFdEntry(fd) orelse return .BADF;
+    const entry = lockFd(fd) orelse return .BADF;
+    defer unlockFdEntry(entry);
 
     const base: i64 = switch (whence) {
         .SET => 0,
@@ -1822,7 +2615,8 @@ pub fn fd_write(
         return err;
     }
 
-    const entry = getFdEntry(fd) orelse return .BADF;
+    const entry = lockFd(fd) orelse return .BADF;
+    defer unlockFdEntry(entry);
     invalidateReadStreamsForEntry(entry);
     if (entry.append) {
         const pair = stream_u8.new();
@@ -1848,7 +2642,7 @@ pub fn fd_write(
         return err;
     }
 
-    const err = fd_pwrite(fd, iovs, iovs_len, entry.position, nwritten);
+    const err = fdPwriteLocked(entry, iovs, iovs_len, entry.position, nwritten);
     if (err == .SUCCESS) {
         entry.position += nwritten.*;
     }
@@ -2115,10 +2909,7 @@ pub fn poll_oneoff(
             .CLOCK => {
                 const clock_sub = sub.u.u.clock;
                 const is_abstime = (clock_sub.flags & wasi.SUBSCRIPTION_CLOCK_ABSTIME) != 0;
-                const callstatus: i32 = if (is_abstime and clock_sub.id == .MONOTONIC)
-                    @"wait-until"(clock_sub.timeout)
-                else
-                    @"wait-for"(clock_sub.timeout);
+                const callstatus = startClockWait(clock_sub.id, clock_sub.timeout, is_abstime);
                 awaitAsyncCall(callstatus);
 
                 events[out_idx] = .{
@@ -2171,6 +2962,7 @@ pub fn random_get(buf: [*]u8, buf_len: usize) callconv(.c) wasi.errno_t {
 }
 
 pub fn sched_yield() callconv(.c) wasi.errno_t {
+    _ = threadYield();
     return .SUCCESS;
 }
 
@@ -2731,5 +3523,40 @@ test "TaskContext waitable_set persistence and FdEntry read stream invalidation"
     try std.testing.expectEqual(@as(wasi.filesize_t, 160), newoffset);
     try std.testing.expectEqual(@as(i32, -1), s.fd_table[6].read_stream);
 }
+
+test "CoopStartArgs layout and cooperative futex waitlist FIFO dequeue" {
+    try std.testing.expectEqual(@as(usize, 0), @offsetOf(CoopStartArgs, "stack_top"));
+
+    var val_a: u32 = 1;
+    var val_b: u32 = 2;
+
+    const bucket = &globalState().futex_buckets[futexBucketIndex(@intFromPtr(&val_a))];
+    const saved_head = bucket.*;
+    defer bucket.* = saved_head;
+    bucket.* = null;
+
+    var n1: WaitNode = .{ .kind = 0, .tid_or_future = 10, .addr = @intFromPtr(&val_a) };
+    var n_other: WaitNode = .{ .kind = 0, .tid_or_future = 11, .addr = @intFromPtr(&val_b) };
+    var n2: WaitNode = .{ .kind = 0, .tid_or_future = 12, .addr = @intFromPtr(&val_a) };
+    waitlistPushBack(bucket, &n1);
+    waitlistPushBack(bucket, &n_other);
+    waitlistPushBack(bucket, &n2);
+
+    // Waking 1 waiter on val_a must wake n1 (FIFO), leaving n_other and n2 queued.
+    // Guarded to non-wasip3 so single-threaded `p3.zig` unit tests emit zero `🧵`
+    // imports and never pass synthetic thread IDs to `thread.resume-later`.
+    if (builtin.os.tag != .wasip3) {
+        try std.testing.expectEqual(FutexWaitResult.again, futexWait(&val_a, 99));
+        try std.testing.expectEqual(@as(u32, 1), futexWake(&val_a, 1, false));
+        try std.testing.expect(n1.woken);
+        try std.testing.expect(!n_other.woken);
+        try std.testing.expect(!n2.woken);
+        try std.testing.expectEqual(@as(u32, 1), futexWake(&val_a, 4, false));
+        try std.testing.expect(n2.woken);
+        try std.testing.expect(!n_other.woken);
+        try std.testing.expectEqual(@as(?*WaitNode, &n_other), bucket.*);
+    }
+}
+
 
 

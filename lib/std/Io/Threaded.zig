@@ -962,6 +962,13 @@ const Thread = struct {
                     .clock = .boot,
                 } } else .none,
             );
+        } else if (native_os == .wasip3) {
+            if (!uncancelable) try Thread.checkCancel();
+            if (timeout_ns) |ns| {
+                _ = std.os.wasi.p3.futexTimedWait(ptr, expect, .MONOTONIC, ns, false);
+            } else {
+                _ = std.os.wasi.p3.futexWait(ptr, expect);
+            }
         } else if (builtin.cpu.arch.isWasm()) {
             comptime assert(builtin.cpu.has(.wasm, .atomics));
             // TODO implement cancelation for WASM futex waits by signaling the futex
@@ -1182,6 +1189,8 @@ const Thread = struct {
 
         if (use_parking_futex) {
             return parking_futex.wake(ptr, max_waiters);
+        } else if (native_os == .wasip3) {
+            _ = std.os.wasi.p3.futexWake(ptr, max_waiters, false);
         } else if (builtin.cpu.arch.isWasm()) {
             comptime assert(builtin.cpu.has(.wasm, .atomics));
             var remaining_waiters = max_waiters;
@@ -1369,7 +1378,7 @@ const Thread = struct {
         // released by the store that made `thread` available to us.
 
         switch (status.cancelation) {
-            .blocked_canceling => if (std.Thread.use_pthreads) {
+            .blocked_canceling => if (std.Thread.use_pthreads and !native_os.isWasi()) {
                 return switch (std.c.pthread_kill(thread.handle, .IO)) {
                     0 => true,
                     else => false,

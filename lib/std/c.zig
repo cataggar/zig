@@ -7357,8 +7357,8 @@ pub const _errno = switch (native_os) {
         .android, .androideabi => private.__errno,
         else => private.__errno_location,
     },
-    .emscripten => private.__errno_location,
-    .wasi, .wasip2, .wasip3, .dragonfly => private.errnoFromThreadLocal,
+    .emscripten, .wasip3 => private.__errno_location,
+    .wasi, .wasip2, .dragonfly => private.errnoFromThreadLocal,
     .windows => private._errno,
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos, .freebsd => private.__error,
     .illumos => private.___errno,
@@ -8393,11 +8393,14 @@ pub const pthread_attr_t = switch (native_os) {
         s_size: usize = 0,
         sched_priority: c_int = 0,
     },
+    .wasi, .wasip2, .wasip3 => extern struct {
+        __i: [if (@sizeOf(c_long) == 8) 14 else 9]c_int,
+    },
     else => void,
 };
 
 pub const pthread_key_t = switch (native_os) {
-    .linux, .emscripten => c_uint,
+    .linux, .emscripten, .wasi, .wasip2, .wasip3 => c_uint,
     .driverkit, .ios, .maccatalyst, .macos, .tvos, .visionos, .watchos => c_ulong,
     // https://github.com/SerenityOS/serenity/blob/b98f537f117b341788023ab82e0c11ca9ae29a57/Kernel/API/POSIX/sys/types.h#L65
     .openbsd, .illumos, .serenity => c_int,

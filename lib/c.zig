@@ -175,7 +175,11 @@ comptime {
         _ = @import("c/unistd.zig");
         _ = @import("c/wasi_cloudlibc.zig");
         _ = @import("c/wasi_sources.zig");
-        _ = @import("c/wasi_thread_stub.zig");
+        if (builtin.os.tag == .wasip3) {
+            _ = @import("c/wasi_coop_threads.zig");
+        } else {
+            _ = @import("c/wasi_thread_stub.zig");
+        }
         _ = @import("c/sys/utsname.zig");
     }
 

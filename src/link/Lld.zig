@@ -1741,7 +1741,13 @@ fn wasmLink(lld: *Lld, arena: Allocator) !void {
             try argv.append("--import-table");
         }
 
-        if (wasm.export_table) {
+        if (wasm.export_table or link.File.Wasm.shouldExportTableForConfig(
+            comp.config.output_mode,
+            comp.config.link_mode,
+            comp.config.pie,
+            wasm.import_table,
+            target.os.tag,
+        )) {
             assert(!wasm.import_table);
             try argv.append("--export-table");
         }
