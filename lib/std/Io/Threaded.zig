@@ -2021,6 +2021,7 @@ pub fn io(t: *Threaded) Io {
 
             .netListenIp = switch (native_os) {
                 .windows => netListenIpWindows,
+                .wasip3 => netListenIpWasip3,
                 else => netListenIpPosix,
             },
             .netListenUnix = switch (native_os) {
@@ -2029,14 +2030,17 @@ pub fn io(t: *Threaded) Io {
             },
             .netAccept = switch (native_os) {
                 .windows => netAcceptWindows,
+                .wasip3 => netAcceptWasip3,
                 else => netAcceptPosix,
             },
             .netBindIp = switch (native_os) {
                 .windows => netBindIpWindows,
+                .wasip3 => netBindIpWasip3,
                 else => netBindIpPosix,
             },
             .netConnectIp = switch (native_os) {
                 .windows => netConnectIpWindows,
+                .wasip3 => netConnectIpWasip3,
                 else => netConnectIpPosix,
             },
             .netConnectUnix = switch (native_os) {
@@ -2047,6 +2051,7 @@ pub fn io(t: *Threaded) Io {
             .netClose = netClose,
             .netShutdown = switch (native_os) {
                 .windows => netShutdownWindows,
+                .wasip3 => netShutdownWasip3,
                 else => netShutdownPosix,
             },
             .netWriteFile = netWriteFile,
@@ -2060,7 +2065,7 @@ pub fn io(t: *Threaded) Io {
 pub const socket_flags_unsupported = is_darwin or native_os == .haiku;
 const have_accept4 = !socket_flags_unsupported;
 const have_flock_open_flags = @hasField(posix.O, "EXLOCK");
-const have_networking = std.options.networking and !native_os.isWasi();
+const have_networking = std.options.networking and (!native_os.isWasi() or native_os == .wasip3);
 const have_flock = @TypeOf(posix.system.flock) != void;
 const have_sendmmsg = native_os == .linux;
 const have_futex = switch (builtin.cpu.arch) {
@@ -12791,7 +12796,7 @@ fn netSocketCreatePair(
 ) net.Socket.CreatePairError![2]net.Socket {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
     _ = t;
-    if (!have_networking) return error.OperationUnsupported;
+    if (!have_networking or native_os == .wasip3) return error.OperationUnsupported;
     if (@TypeOf(posix.system.socketpair) == void) return error.OperationUnsupported;
     if (native_os == .haiku) @panic("TODO");
 
@@ -13049,6 +13054,7 @@ fn netRead(socket_handle: net.Socket.Handle, data: [][]u8, control: []u8) net.St
     if (!have_networking) return error.NetworkDown;
 
     if (is_windows) return .{ .data_len = try netReadWindows(socket_handle, data) };
+    if (native_os == .wasip3) return netReadWasip3(socket_handle, data);
     return netReadPosix(socket_handle, data, control);
 }
 
@@ -13185,6 +13191,7 @@ fn netSendPosix(
     nonblocking: bool,
 ) struct { ?(net.Socket.SendError || error{WouldBlock}), usize } {
     if (!have_networking) return .{ error.NetworkDown, 0 };
+    if (native_os == .wasip3) return netSendWasip3(socket_handle, messages, flags, nonblocking);
 
     const posix_flags: u32 =
         @as(u32, if (@hasDecl(posix.MSG, "CONFIRM") and flags.confirm) posix.MSG.CONFIRM else 0) |
@@ -13399,6 +13406,7 @@ fn netReceivePosix(
     flags: net.ReceiveFlags,
     nonblocking: bool,
 ) (net.Socket.ReceiveError || error{WouldBlock})!void {
+    if (native_os == .wasip3) return netReceiveWasip3(socket_handle, message, data_buffer, flags, nonblocking);
     // recvmmsg is useless, here's why:
     // * [timeout bug](https://bugzilla.kernel.org/show_bug.cgi?id=75371)
     // * it wants iovecs for each message but we have a better API: one data
@@ -13544,6 +13552,7 @@ fn netWritePosix(
     control: []const u8,
 ) net.Stream.Writer.Error!usize {
     if (!have_networking) return error.NetworkDown;
+    if (native_os == .wasip3) return netWriteWasip3(fd, header, data, splat, control);
 
     var iovecs: [max_iovecs_len]posix.iovec_const = undefined;
     var msg: posix.msghdr_const = .{
@@ -13794,11 +13803,492 @@ fn netShutdownWindows(userdata: ?*anyopaque, handle: net.Socket.Handle, how: net
     }
 }
 
+fn ipAddressToWasip3(a: *const IpAddress) std.os.wasi.p3.IpSocketAddress {
+    return switch (a.*) {
+        .ip4 => |v4| blk: {
+            var out: std.os.wasi.p3.IpSocketAddress = .{ .family = .ipv4, .port = v4.port };
+            @memcpy(out.bytes[0..4], &v4.bytes);
+            break :blk out;
+        },
+        .ip6 => |*v6| .{
+            .family = .ipv6,
+            .port = v6.port,
+            .bytes = v6.bytes,
+            .flow_info = v6.flow,
+            .scope_id = v6.interface.index,
+        },
+    };
+}
+
+fn ipAddressFromWasip3(a: std.os.wasi.p3.IpSocketAddress) IpAddress {
+    return switch (a.family) {
+        .ipv4 => .{ .ip4 = .{ .bytes = a.bytes[0..4].*, .port = a.port } },
+        .ipv6 => .{ .ip6 = .{
+            .bytes = a.bytes,
+            .port = a.port,
+            .flow = a.flow_info,
+            .interface = .{ .index = a.scope_id },
+        } },
+    };
+}
+
+fn wasip3SocketKind(mode: net.Socket.Mode, protocol: ?net.Protocol) ?std.os.wasi.p3.FdKind {
+    return switch (mode) {
+        .stream => if (protocol == null or protocol.? == .tcp) .tcp_socket else null,
+        .dgram => if (protocol == null or protocol.? == .udp) .udp_socket else null,
+        else => null,
+    };
+}
+
+fn netListenIpWasip3(
+    userdata: ?*anyopaque,
+    address: *const IpAddress,
+    options: IpAddress.ListenOptions,
+) IpAddress.ListenError!net.Socket {
+    _ = userdata;
+    if (!have_networking) return error.NetworkDown;
+    try Thread.checkCancel();
+    const p3 = std.os.wasi.p3;
+    const kind = wasip3SocketKind(options.mode, options.protocol) orelse return error.SocketModeUnsupported;
+    if (kind != .tcp_socket) return error.SocketModeUnsupported;
+
+    const waddr = ipAddressToWasip3(address);
+    var fd: std.os.wasi.fd_t = -1;
+    switch (p3.sockCreate(.tcp_socket, waddr.family, false, &fd)) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        .OPNOTSUPP => return error.SocketModeUnsupported,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+    errdefer closeFd(fd);
+
+    switch (p3.sockBind(fd, waddr)) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .ADDRINUSE => return error.AddressInUse,
+        .ADDRNOTAVAIL => return error.AddressUnavailable,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+
+    switch (p3.sockListen(fd, options.kernel_backlog)) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .ADDRINUSE => return error.AddressInUse,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+
+    var local: p3.IpSocketAddress = .{};
+    switch (p3.sockGetLocalAddr(fd, &local)) {
+        .SUCCESS => {},
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+    return .{ .handle = fd, .address = ipAddressFromWasip3(local) };
+}
+
+fn netAcceptWasip3(
+    userdata: ?*anyopaque,
+    listen_fd: net.Socket.Handle,
+    options: net.Server.AcceptOptions,
+) net.Server.AcceptError!net.Socket {
+    _ = userdata;
+    _ = options;
+    if (!have_networking) return error.NetworkDown;
+    try Thread.checkCancel();
+    const p3 = std.os.wasi.p3;
+    var fd: std.os.wasi.fd_t = -1;
+    var peer: p3.IpSocketAddress = .{};
+    switch (p3.sockAcceptAddr(listen_fd, .{}, &fd, &peer)) {
+        .SUCCESS => return .{ .handle = fd, .address = ipAddressFromWasip3(peer) },
+        .AGAIN => return error.WouldBlock,
+        .CONNABORTED => return error.ConnectionAborted,
+        .INVAL => return error.SocketNotListening,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .PERM, .ACCES => return error.BlockedByFirewall,
+        .NETDOWN => return error.NetworkDown,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+}
+
+fn netBindIpWasip3(
+    userdata: ?*anyopaque,
+    address: *const IpAddress,
+    options: IpAddress.BindOptions,
+) IpAddress.BindError!net.Socket {
+    _ = userdata;
+    if (!have_networking) return error.NetworkDown;
+    try Thread.checkCancel();
+    if (options.allow_broadcast) return error.OptionUnsupported;
+    if (address.* == .ip6 and options.ip6_only == false) return error.OptionUnsupported;
+    const p3 = std.os.wasi.p3;
+    const kind = wasip3SocketKind(options.mode, options.protocol) orelse return error.SocketModeUnsupported;
+    const waddr = ipAddressToWasip3(address);
+    var fd: std.os.wasi.fd_t = -1;
+    switch (p3.sockCreate(kind, waddr.family, false, &fd)) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        .OPNOTSUPP => return error.SocketModeUnsupported,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+    errdefer closeFd(fd);
+
+    switch (p3.sockBind(fd, waddr)) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .ADDRINUSE => return error.AddressInUse,
+        .ADDRNOTAVAIL => return error.AddressUnavailable,
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+
+    var local: p3.IpSocketAddress = .{};
+    switch (p3.sockGetLocalAddr(fd, &local)) {
+        .SUCCESS => {},
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+    return .{ .handle = fd, .address = ipAddressFromWasip3(local) };
+}
+
+fn netConnectIpWasip3(
+    userdata: ?*anyopaque,
+    address: *const IpAddress,
+    options: IpAddress.ConnectOptions,
+) IpAddress.ConnectError!net.Socket {
+    const t: *Threaded = @ptrCast(@alignCast(userdata));
+    if (!have_networking) return error.NetworkDown;
+    try Thread.checkCancel();
+    const p3 = std.os.wasi.p3;
+    const kind = wasip3SocketKind(options.mode, options.protocol) orelse return error.SocketModeUnsupported;
+    const waddr = ipAddressToWasip3(address);
+    var fd: std.os.wasi.fd_t = -1;
+    switch (p3.sockCreate(kind, waddr.family, false, &fd)) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .MFILE => return error.ProcessFdQuotaExceeded,
+        .NFILE => return error.SystemFdQuotaExceeded,
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        .OPNOTSUPP => return error.SocketModeUnsupported,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+    errdefer closeFd(fd);
+
+    switch (options.timeout) {
+        .none => {},
+        .duration => |d| {
+            if (d.raw.nanoseconds <= 0) return error.Timeout;
+            const ns: u64 = @intCast(@min(d.raw.nanoseconds, @as(i96, std.math.maxInt(u64))));
+            _ = p3.sockSetOptU64(fd, .so_sndtimeo_ns, ns);
+        },
+        .deadline => |dl| {
+            const cur_time = Io.Clock.Timestamp.now(io(t), dl.clock);
+            const rem = cur_time.durationTo(dl);
+            if (rem.raw.nanoseconds <= 0) return error.Timeout;
+            const ns: u64 = @intCast(@min(rem.raw.nanoseconds, @as(i96, std.math.maxInt(u64))));
+            _ = p3.sockSetOptU64(fd, .so_sndtimeo_ns, ns);
+        },
+    }
+    defer if (options.timeout != .none) {
+        _ = p3.sockSetOptU64(fd, .so_sndtimeo_ns, 0);
+    };
+
+    switch (p3.sockConnect(fd, waddr)) {
+        .SUCCESS => {},
+        .ACCES, .PERM => return error.AccessDenied,
+        .ADDRNOTAVAIL => return error.AddressUnavailable,
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        .ADDRINUSE => return error.AddressUnavailable,
+        .ALREADY, .INPROGRESS => return error.ConnectionPending,
+        .CONNREFUSED => return error.ConnectionRefused,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .HOSTUNREACH => return error.HostUnreachable,
+        .NETUNREACH => return error.NetworkUnreachable,
+        .TIMEDOUT => return error.Timeout,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+
+    var local: p3.IpSocketAddress = .{};
+    switch (p3.sockGetLocalAddr(fd, &local)) {
+        .SUCCESS => {},
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+    return .{ .handle = fd, .address = ipAddressFromWasip3(local) };
+}
+
+fn netShutdownWasip3(
+    userdata: ?*anyopaque,
+    handle: net.Socket.Handle,
+    how: net.ShutdownHow,
+) net.ShutdownError!void {
+    _ = userdata;
+    if (!have_networking) return error.NetworkDown;
+    try Thread.checkCancel();
+    const sd: std.os.wasi.sdflags_t = .{
+        .RD = how != .send,
+        .WR = how != .recv,
+    };
+    switch (std.os.wasi.p3.sockShutdown(handle, sd)) {
+        .SUCCESS => {},
+        .NOTCONN => return error.SocketUnconnected,
+        .CONNABORTED => return error.ConnectionAborted,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .NETDOWN => return error.NetworkDown,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+}
+
+fn netReadWasip3(fd: net.Socket.Handle, data: [][]u8) net.Stream.Reader.Error!net.Stream.ReadResult {
+    try Thread.checkCancel();
+    var iovecs: [max_iovecs_len]std.os.wasi.iovec_t = undefined;
+    var i: usize = 0;
+    for (data) |buf| {
+        if (i == iovecs.len) break;
+        if (buf.len != 0) {
+            iovecs[i] = .{ .base = buf.ptr, .len = buf.len };
+            i += 1;
+        }
+    }
+    if (i == 0) return .{ .data_len = 0 };
+    var n: usize = 0;
+    var out_flags: std.os.wasi.p3.SockMsgFlags = .{};
+    switch (std.os.wasi.p3.sockRecvFrom(fd, &iovecs, i, .{}, &n, &out_flags, null)) {
+        .SUCCESS => return .{ .data_len = n },
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .NOTCONN, .PIPE => return error.SocketUnconnected,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .TIMEDOUT, .AGAIN => return error.ConnectionTimedOut,
+        .NETDOWN => return error.NetworkDown,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+}
+
+fn netWriteWasip3(
+    fd: net.Socket.Handle,
+    header: []const u8,
+    data: []const []const u8,
+    splat: usize,
+    control: []const u8,
+) net.Stream.Writer.Error!usize {
+    try Thread.checkCancel();
+    if (control.len != 0) return error.Unexpected;
+    var iovecs: [max_iovecs_len]std.os.wasi.ciovec_t = undefined;
+    var iovlen: u32 = 0;
+    addBuf(&iovecs, &iovlen, header);
+    for (data[0 .. data.len - 1]) |bytes| addBuf(&iovecs, &iovlen, bytes);
+    const pattern = data[data.len - 1];
+
+    var splat_backup_buffer: [splat_buffer_size]u8 = undefined;
+    if (iovecs.len - iovlen != 0) switch (splat) {
+        0 => {},
+        1 => addBuf(&iovecs, &iovlen, pattern),
+        else => switch (pattern.len) {
+            0 => {},
+            1 => {
+                const memset_len = @min(splat_backup_buffer.len, splat);
+                const buf = splat_backup_buffer[0..memset_len];
+                @memset(buf, pattern[0]);
+                addBuf(&iovecs, &iovlen, buf);
+                var remaining_splat = splat - buf.len;
+                while (remaining_splat > splat_backup_buffer.len and iovecs.len - iovlen != 0) {
+                    addBuf(&iovecs, &iovlen, &splat_backup_buffer);
+                    remaining_splat -= splat_backup_buffer.len;
+                }
+                addBuf(&iovecs, &iovlen, splat_backup_buffer[0..@min(remaining_splat, splat_backup_buffer.len)]);
+            },
+            else => for (0..@min(splat, iovecs.len - iovlen)) |_| {
+                addBuf(&iovecs, &iovlen, pattern);
+            },
+        },
+    };
+    if (iovlen == 0) return 0;
+
+    var n: usize = 0;
+    switch (std.os.wasi.p3.sockSendTo(fd, &iovecs, iovlen, .{}, null, &n)) {
+        .SUCCESS => return n,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .PIPE, .NOTCONN => return error.SocketUnconnected,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .AFNOSUPPORT => return error.AddressFamilyUnsupported,
+        .HOSTUNREACH => return error.HostUnreachable,
+        .NETUNREACH => return error.NetworkUnreachable,
+        .TIMEDOUT, .AGAIN => return error.ConnectionTimedOut,
+        .NETDOWN => return error.NetworkDown,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+}
+
+fn netSendWasip3(
+    socket_handle: net.Socket.Handle,
+    messages: []net.OutgoingMessage,
+    flags: net.SendFlags,
+    nonblocking: bool,
+) struct { ?(net.Socket.SendError || error{WouldBlock}), usize } {
+    Thread.checkCancel() catch |err| return .{ err, 0 };
+    if (flags.confirm or flags.dont_route or flags.eor or flags.oob or flags.fastopen) {
+        return .{ error.Unexpected, 0 };
+    }
+    const p3 = std.os.wasi.p3;
+    const mflags: p3.SockMsgFlags = .{ .dontwait = nonblocking, .nosignal = true };
+    var i: usize = 0;
+    while (i < messages.len) : (i += 1) {
+        const msg = &messages[i];
+        if (msg.control.len != 0) return .{ error.Unexpected, i };
+        const iov = std.os.wasi.ciovec_t{ .base = msg.data_ptr, .len = msg.data_len };
+        var nwritten: usize = 0;
+        const dest = ipAddressToWasip3(msg.address);
+        const err: ?(net.Socket.SendError || error{WouldBlock}) = switch (p3.sockSendTo(socket_handle, (&iov)[0..1], 1, mflags, dest, &nwritten)) {
+            .SUCCESS => null,
+            .ACCES, .PERM => error.AccessDenied,
+            .AGAIN => if (nonblocking) error.WouldBlock else error.ConnectionTimedOut,
+            .CONNREFUSED => error.ConnectionRefused,
+            .CONNRESET => error.ConnectionResetByPeer,
+            .MSGSIZE => error.MessageOversize,
+            .NOMEM, .NOBUFS => error.SystemResources,
+            .PIPE, .NOTCONN => error.SocketUnconnected,
+            .AFNOSUPPORT => error.AddressFamilyUnsupported,
+            .HOSTUNREACH => error.HostUnreachable,
+            .NETUNREACH => error.NetworkUnreachable,
+            .TIMEDOUT => error.ConnectionTimedOut,
+            .NETDOWN => error.NetworkDown,
+            else => |e| posix.unexpectedErrno(e),
+        };
+        if (err) |e| return .{ e, i };
+        msg.data_len = nwritten;
+    }
+    return .{ null, i };
+}
+
+fn netReceiveWasip3(
+    socket_handle: net.Socket.Handle,
+    message: *net.IncomingMessage,
+    data_buffer: []u8,
+    flags: net.ReceiveFlags,
+    nonblocking: bool,
+) (net.Socket.ReceiveError || error{WouldBlock})!void {
+    try Thread.checkCancel();
+    if (flags.oob) return error.Unexpected;
+    const p3 = std.os.wasi.p3;
+    const mflags: p3.SockMsgFlags = .{
+        .peek = flags.peek,
+        .trunc = flags.trunc,
+        .dontwait = nonblocking,
+    };
+    var iov = std.os.wasi.iovec_t{ .base = data_buffer.ptr, .len = data_buffer.len };
+    var nread: usize = 0;
+    var out_flags: p3.SockMsgFlags = .{};
+    var sender: p3.IpSocketAddress = .{};
+    switch (p3.sockRecvFrom(socket_handle, (&iov)[0..1], 1, mflags, &nread, &out_flags, &sender)) {
+        .SUCCESS => {
+            message.* = .{
+                .from = ipAddressFromWasip3(sender),
+                .data = data_buffer[0..@min(nread, data_buffer.len)],
+                .control = message.control[0..0],
+                .flags = .{
+                    .eor = false,
+                    .trunc = out_flags.trunc,
+                    .ctrunc = false,
+                    .oob = false,
+                    .errqueue = false,
+                },
+            };
+        },
+        .AGAIN => return if (nonblocking) error.WouldBlock else error.ConnectionTimedOut,
+        .CONNREFUSED => return error.PortUnreachable,
+        .NOMEM, .NOBUFS => return error.SystemResources,
+        .NOTCONN, .PIPE => return error.SocketUnconnected,
+        .MSGSIZE => return error.MessageOversize,
+        .CONNRESET => return error.ConnectionResetByPeer,
+        .TIMEDOUT => return error.ConnectionTimedOut,
+        .NETDOWN => return error.NetworkDown,
+        else => |e| return posix.unexpectedErrno(e),
+    }
+}
+
+fn netLookupWasip3(
+    t: *Threaded,
+    host_name: HostName,
+    resolved: *Io.Queue(HostName.LookupResult),
+    options: HostName.LookupOptions,
+) (net.HostName.LookupError || Io.QueueClosedError)!void {
+    try Thread.checkCancel();
+    const t_io = t.io();
+    const name = host_name.bytes;
+
+    if (IpAddress.parseIp6(name, options.port)) |addr| {
+        if (options.family == .ip4) return error.UnknownHostName;
+        if (copyCanon(options.canonical_name_buffer, name)) |canon| {
+            try resolved.putAll(t_io, &.{ .{ .address = addr }, .{ .canonical_name = canon } });
+        } else {
+            try resolved.putOne(t_io, .{ .address = addr });
+        }
+        return;
+    } else |_| {}
+
+    if (IpAddress.parseIp4(name, options.port)) |addr| {
+        if (options.family == .ip6) return error.UnknownHostName;
+        if (copyCanon(options.canonical_name_buffer, name)) |canon| {
+            try resolved.putAll(t_io, &.{ .{ .address = addr }, .{ .canonical_name = canon } });
+        } else {
+            try resolved.putOne(t_io, .{ .address = addr });
+        }
+        return;
+    } else |_| {}
+
+    const p3 = std.os.wasi.p3;
+    const filter: ?p3.IpAddressFamily = if (options.family) |f| switch (f) {
+        .ip4 => .ipv4,
+        .ip6 => .ipv6,
+    } else null;
+    // Reserve 1 slot for canonical_name so a synchronous caller with a 16-entry queue never deadlocks.
+    const reserve_canon: usize = @intFromBool(options.canonical_name_buffer != null);
+    const max_addrs: usize = 16 - reserve_canon;
+    var raw_ips: [16]p3.IpAddress = undefined;
+    var raw_count: usize = 0;
+    switch (p3.resolveAddressesFiltered(name, filter, raw_ips[0..max_addrs], &raw_count)) {
+        .success => {},
+        .access_denied => return error.AccessDenied,
+        .invalid_argument, .name_unresolvable => return error.UnknownHostName,
+        .temporary_resolver_failure, .permanent_resolver_failure, .other => return error.NameServerFailure,
+    }
+
+    var emitted: usize = 0;
+    for (raw_ips[0..raw_count]) |ip| {
+        const addr: IpAddress = switch (ip.family) {
+            .ipv4 => .{ .ip4 = .{ .bytes = ip.bytes[0..4].*, .port = options.port } },
+            .ipv6 => .{ .ip6 = .{ .bytes = ip.bytes, .port = options.port } },
+        };
+        try resolved.putOne(t_io, .{ .address = addr });
+        emitted += 1;
+    }
+    if (emitted == 0) return error.UnknownHostName;
+    if (copyCanon(options.canonical_name_buffer, name)) |canon| {
+        try resolved.putOne(t_io, .{ .canonical_name = canon });
+    }
+}
+
 fn netInterfaceNameResolve(
     userdata: ?*anyopaque,
     name: *const net.Interface.Name,
 ) net.Interface.Name.ResolveError!net.Interface {
-    if (!have_networking) return error.InterfaceNotFound;
+    if (!have_networking or native_os == .wasip3) return error.InterfaceNotFound;
     const t: *Threaded = @ptrCast(@alignCast(userdata));
 
     if (native_os == .linux) {
@@ -13910,6 +14400,8 @@ fn netInterfaceNameResolve(
 fn netInterfaceName(userdata: ?*anyopaque, interface: net.Interface) net.Interface.NameError!net.Interface.Name {
     const t: *Threaded = @ptrCast(@alignCast(userdata));
 
+    if (native_os == .wasip3) return error.InterfaceNotFound;
+
     if (native_os == .linux) {
         try Thread.checkCancel();
         @panic("TODO implement netInterfaceName for linux");
@@ -14003,6 +14495,7 @@ fn netLookupFallible(
     options: HostName.LookupOptions,
 ) (net.HostName.LookupError || Io.QueueClosedError)!void {
     if (!have_networking) return error.NetworkDown;
+    if (native_os == .wasip3) return netLookupWasip3(t, host_name, resolved, options);
 
     const t_io = t.io();
     const name = host_name.bytes;

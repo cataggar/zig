@@ -312,11 +312,13 @@ pub fn main(init: std.process.Init) !void {
     try verifyRandom(io);
     try verifyFilesystem(io);
     try verifyWasmAllocator();
+    try verifySocketsZig(io);
     if (!builtin.single_threaded) {
         try verifyZigCoopThreads(io);
     }
     if (builtin.link_libc) {
         try verifyLibcCoopPthreads();
+        try verifyLibcSockets();
     }
 }
 
@@ -1031,4 +1033,794 @@ test "wasip3 cooperative std.Thread" {
 test "wasip3 cooperative libc pthreads" {
     if (!builtin.link_libc) return error.SkipZigTest;
     try verifyLibcCoopPthreads();
+}
+
+test "wasip3 sockets and DNS (Zig std.Io.net & p3)" {
+    try verifySocketsZig(testing.io);
+}
+
+test "wasip3 sockets and DNS (POSIX libc)" {
+    if (!builtin.link_libc) return error.SkipZigTest;
+    try verifyLibcSockets();
+}
+
+fn verifySocketsZig(io: Io) !void {
+    const wasi = std.os.wasi;
+    const p3 = wasi.p3;
+    const IpAddress = Io.net.IpAddress;
+
+    // 1. std.Io.net TCP loopback (IPv4 and IPv6)
+    const tcp_addrs = [_]IpAddress{
+        .{ .ip4 = .loopback(0) },
+        .{ .ip6 = .loopback(0) },
+    };
+    for (tcp_addrs) |bind_addr| {
+        var server = IpAddress.listen(&bind_addr, io, .{ .reuse_address = true }) catch |err| {
+            // Allow IPv6 skip only if host kernel disables IPv6.
+            if (bind_addr == .ip6 and (err == error.AddressUnavailable or err == error.AddressFamilyUnsupported)) continue;
+            return err;
+        };
+        defer server.deinit(io);
+        try testing.expect(server.socket.address.getPort() != 0);
+
+        // Verify fd_filestat_get, fd_fdstat_get, and fd_seek(.SPIPE) on socket fd.
+        var st: wasi.filestat_t = undefined;
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_filestat_get(server.socket.handle, &st));
+        try testing.expectEqual(wasi.filetype_t.SOCKET_STREAM, st.filetype);
+        var fdstat: wasi.fdstat_t = undefined;
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_fdstat_get(server.socket.handle, &fdstat));
+        try testing.expectEqual(wasi.filetype_t.SOCKET_STREAM, fdstat.fs_filetype);
+        var seek_pos: wasi.filesize_t = 0;
+        try testing.expectEqual(wasi.errno_t.SPIPE, wasi.fd_seek(server.socket.handle, 0, .CUR, &seek_pos));
+
+        var client = try IpAddress.connect(&server.socket.address, io, .{ .mode = .stream });
+        defer client.close(io);
+
+        var accepted = try server.accept(io);
+        defer accepted.close(io);
+
+        // poll_oneoff: timeout fires when no bytes are available yet.
+        {
+            var subs = [2]wasi.subscription_t{
+                std.mem.zeroes(wasi.subscription_t),
+                std.mem.zeroes(wasi.subscription_t),
+            };
+            subs[0].userdata = 101;
+            subs[0].u.tag = .FD_READ;
+            subs[0].u.u.fd_read.fd = accepted.socket.handle;
+            subs[1].userdata = 202;
+            subs[1].u.tag = .CLOCK;
+            subs[1].u.u.clock.id = .MONOTONIC;
+            subs[1].u.u.clock.timeout = 5 * std.time.ns_per_ms;
+
+            var evs: [2]wasi.event_t = undefined;
+            var nev: usize = 0;
+            try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.poll_oneoff(&subs[0], &evs[0], 2, &nev));
+            try testing.expect(nev >= 1);
+            try testing.expectEqual(wasi.eventtype_t.CLOCK, evs[0].type);
+            try testing.expectEqual(@as(wasi.userdata_t, 202), evs[0].userdata);
+        }
+
+        // Write via Stream.writer -> verify poll_oneoff(.FD_READ) readiness -> peek via sock_recv -> read via Stream.reader.
+        var wbuf: [64]u8 = undefined;
+        var writer = client.writer(io, &wbuf);
+        try writer.interface.writeAll("hello-std-io-tcp!");
+        try writer.interface.flush();
+
+        {
+            var subs = [2]wasi.subscription_t{
+                std.mem.zeroes(wasi.subscription_t),
+                std.mem.zeroes(wasi.subscription_t),
+            };
+            subs[0].userdata = 303;
+            subs[0].u.tag = .FD_READ;
+            subs[0].u.u.fd_read.fd = accepted.socket.handle;
+            subs[1].userdata = 404;
+            subs[1].u.tag = .CLOCK;
+            subs[1].u.u.clock.id = .MONOTONIC;
+            subs[1].u.u.clock.timeout = 2 * std.time.ns_per_s;
+
+            var evs: [2]wasi.event_t = undefined;
+            var nev: usize = 0;
+            try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.poll_oneoff(&subs[0], &evs[0], 2, &nev));
+            var saw_read = false;
+            for (evs[0..nev]) |ev| {
+                if (ev.type == .FD_READ and ev.userdata == 303) {
+                    try testing.expectEqual(wasi.errno_t.SUCCESS, ev.@"error");
+                    try testing.expect(ev.fd_readwrite.nbytes > 0);
+                    saw_read = true;
+                }
+            }
+            try testing.expect(saw_read);
+        }
+
+        // Preview 1 sock_recv MSG_PEEK should not consume bytes.
+        var peek_buf: [32]u8 = undefined;
+        var peek_iov = wasi.iovec_t{ .base = &peek_buf, .len = peek_buf.len };
+        var peek_n: usize = 0;
+        var peek_flags: wasi.roflags_t = 0;
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.sock_recv(accepted.socket.handle, (&peek_iov)[0..1], 1, wasi.SOCK.RECV_PEEK, &peek_n, &peek_flags));
+        try testing.expectEqualStrings("hello-std-io-tcp!", peek_buf[0..peek_n]);
+
+        // Stream.reader reads the exact same bytes after peek.
+        var rbuf: [64]u8 = undefined;
+        var reader = accepted.reader(io, &rbuf);
+        var got: [17]u8 = undefined;
+        try reader.interface.readSliceAll(&got);
+        try testing.expectEqualStrings("hello-std-io-tcp!", &got);
+
+        // Reply via Preview 1 sock_send and read via fd_read.
+        const reply = "pong-tcp";
+        var reply_iov = wasi.ciovec_t{ .base = reply.ptr, .len = reply.len };
+        var sent_n: usize = 0;
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.sock_send(accepted.socket.handle, (&reply_iov)[0..1], 1, 0, &sent_n));
+        try testing.expectEqual(reply.len, sent_n);
+
+        var reply_buf: [32]u8 = undefined;
+        var reply_riov = wasi.iovec_t{ .base = &reply_buf, .len = reply_buf.len };
+        var reply_nr: usize = 0;
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_read(client.socket.handle, (&reply_riov)[0..1], 1, &reply_nr));
+        try testing.expectEqualStrings(reply, reply_buf[0..reply_nr]);
+
+        // Shutdown write half -> peer sees EOF (0 bytes).
+        try client.shutdown(io, .send);
+        var eof_buf: [8]u8 = undefined;
+        var eof_iov = wasi.iovec_t{ .base = &eof_buf, .len = eof_buf.len };
+        var eof_n: usize = 99;
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_read(accepted.socket.handle, (&eof_iov)[0..1], 1, &eof_n));
+        try testing.expectEqual(@as(usize, 0), eof_n);
+    }
+
+    // 2. std.Io.net UDP loopback (IPv4 and IPv6)
+    const udp_addrs = [_]IpAddress{
+        .{ .ip4 = .loopback(0) },
+        .{ .ip6 = .loopback(0) },
+    };
+    for (udp_addrs) |bind_addr| {
+        var sock_a = IpAddress.bind(&bind_addr, io, .{ .mode = .dgram }) catch |err| {
+            if (bind_addr == .ip6 and (err == error.AddressUnavailable or err == error.AddressFamilyUnsupported)) continue;
+            return err;
+        };
+        defer sock_a.close(io);
+        var sock_b = try IpAddress.bind(&bind_addr, io, .{ .mode = .dgram });
+        defer sock_b.close(io);
+
+        try sock_b.send(io, &sock_a.address, "udp-std-io-msg");
+        var ubuf: [64]u8 = undefined;
+        const incoming = try sock_a.receive(io, &ubuf);
+        try testing.expectEqualStrings("udp-std-io-msg", incoming.data);
+        try testing.expectEqual(sock_b.address.getPort(), incoming.from.getPort());
+    }
+
+    // 3. std.Io.net.HostName.lookup + p3.resolveAddresses
+    {
+        var ips: [16]p3.IpAddress = undefined;
+        var nips: usize = 0;
+        try testing.expectEqual(p3.LookupError.success, p3.resolveAddresses("localhost", &ips, &nips));
+        try testing.expect(nips >= 1);
+
+        var q_buf: [16]Io.net.HostName.LookupResult = undefined;
+        var queue: Io.Queue(Io.net.HostName.LookupResult) = .init(&q_buf);
+        const host = try Io.net.HostName.init("localhost");
+        var canon_buf: [Io.net.HostName.max_len]u8 = undefined;
+        try host.lookup(io, &queue, .{ .port = 8080, .canonical_name_buffer = &canon_buf });
+        var found_addr = false;
+        while (queue.getOneUncancelable(io)) |item| {
+            switch (item) {
+                .address => |a| {
+                    try testing.expectEqual(@as(u16, 8080), a.getPort());
+                    found_addr = true;
+                },
+                .canonical_name => |cn| {
+                    try testing.expectEqualStrings("localhost", cn.bytes);
+                },
+            }
+        } else |err| switch (err) {
+            error.Closed => {},
+        }
+        try testing.expect(found_addr);
+    }
+
+    // 4. Cooperative multi-threaded TCP echo via std.Thread + std.Io.net
+    // 4. Cooperative multi-threaded TCP echo + shutdown(SHUT_RD) wakeup via std.Thread + std.Io.net
+    if (comptime !builtin.single_threaded) {
+        const payload = "coop-thread-echo";
+        const EchoCtx = struct {
+            io: Io,
+            server: *Io.net.Server,
+            ok: bool = false,
+            fn run(self: *@This()) void {
+                var conn = self.server.accept(self.io) catch return;
+                defer conn.close(self.io);
+                var buf: [payload.len]u8 = undefined;
+                var got_n: usize = 0;
+                while (got_n < buf.len) {
+                    var iov = wasi.iovec_t{ .base = buf[got_n..].ptr, .len = buf.len - got_n };
+                    var nr: usize = 0;
+                    if (wasi.fd_read(conn.socket.handle, (&iov)[0..1], 1, &nr) != .SUCCESS or nr == 0) return;
+                    got_n += nr;
+                }
+                var sent_n: usize = 0;
+                while (sent_n < got_n) {
+                    var ciov = wasi.ciovec_t{ .base = buf[sent_n..].ptr, .len = got_n - sent_n };
+                    var nw: usize = 0;
+                    if (wasi.fd_write(conn.socket.handle, (&ciov)[0..1], 1, &nw) != .SUCCESS or nw == 0) return;
+                    sent_n += nw;
+                }
+                self.ok = true;
+            }
+        };
+        const lo4: IpAddress = .{ .ip4 = .loopback(0) };
+        var server = try IpAddress.listen(&lo4, io, .{ .reuse_address = true });
+        defer server.deinit(io);
+        var ectx: EchoCtx = .{ .io = io, .server = &server };
+        const th = try std.Thread.spawn(.{}, EchoCtx.run, .{&ectx});
+        std.Thread.yield() catch {};
+        var cli = try IpAddress.connect(&server.socket.address, io, .{ .mode = .stream });
+        defer cli.close(io);
+        var sent_n: usize = 0;
+        while (sent_n < payload.len) {
+            var ciov = wasi.ciovec_t{ .base = payload.ptr + sent_n, .len = payload.len - sent_n };
+            var nw: usize = 0;
+            try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_write(cli.socket.handle, (&ciov)[0..1], 1, &nw));
+            sent_n += nw;
+        }
+        var rbuf: [payload.len]u8 = undefined;
+        var got_n: usize = 0;
+        while (got_n < rbuf.len) {
+            var riov = wasi.iovec_t{ .base = rbuf[got_n..].ptr, .len = rbuf.len - got_n };
+            var nr: usize = 0;
+            try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.fd_read(cli.socket.handle, (&riov)[0..1], 1, &nr));
+            try testing.expect(nr > 0);
+            got_n += nr;
+        }
+        try testing.expectEqualStrings(payload, &rbuf);
+        th.join();
+        try testing.expect(ectx.ok);
+
+        // Regression test: shutdown(SHUT_RD) from another thread wakes a blocked reader without deadlocking.
+        var cli2 = try IpAddress.connect(&server.socket.address, io, .{ .mode = .stream });
+        defer cli2.close(io);
+        var acc2 = try server.accept(io);
+        defer acc2.close(io);
+        const WakeCtx = struct {
+            fd: wasi.fd_t,
+            done: bool = false,
+            nread: usize = 99,
+            err: wasi.errno_t = .IO,
+            fn run(self: *@This()) void {
+                var b: [16]u8 = undefined;
+                var iov = wasi.iovec_t{ .base = &b, .len = b.len };
+                self.err = wasi.fd_read(self.fd, (&iov)[0..1], 1, &self.nread);
+                self.done = true;
+            }
+        };
+        var wctx: WakeCtx = .{ .fd = acc2.socket.handle };
+        const wth = try std.Thread.spawn(.{}, WakeCtx.run, .{&wctx});
+        std.Thread.yield() catch {};
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.sock_shutdown(acc2.socket.handle, .{ .RD = true }));
+        wth.join();
+        try testing.expect(wctx.done);
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wctx.err);
+        try testing.expectEqual(@as(usize, 0), wctx.nread);
+
+        // Regression test: shutdown(SHUT_RD) from another thread wakes a blocked poll_oneoff(FD_READ).
+        var cli3 = try IpAddress.connect(&server.socket.address, io, .{ .mode = .stream });
+        defer cli3.close(io);
+        var acc3 = try server.accept(io);
+        defer acc3.close(io);
+        const PollWakeCtx = struct {
+            fd: wasi.fd_t,
+            done: bool = false,
+            nev: usize = 0,
+            err: wasi.errno_t = .IO,
+            fn run(self: *@This()) void {
+                const sub = wasi.subscription_t{
+                    .userdata = 99,
+                    .u = .{ .tag = .FD_READ, .u = .{ .fd_read = .{ .fd = self.fd } } },
+                };
+                var ev: wasi.event_t = undefined;
+                self.err = wasi.poll_oneoff(&sub, &ev, 1, &self.nev);
+                self.done = true;
+            }
+        };
+        var pwctx: PollWakeCtx = .{ .fd = acc3.socket.handle };
+        const pwth = try std.Thread.spawn(.{}, PollWakeCtx.run, .{&pwctx});
+        std.Thread.yield() catch {};
+        try testing.expectEqual(wasi.errno_t.SUCCESS, wasi.sock_shutdown(acc3.socket.handle, .{ .RD = true }));
+        pwth.join();
+        try testing.expect(pwctx.done);
+        try testing.expectEqual(wasi.errno_t.SUCCESS, pwctx.err);
+        try testing.expectEqual(@as(usize, 1), pwctx.nev);
+    }
+}
+
+fn verifyLibcSockets() !void {
+    if (comptime !builtin.link_libc) return;
+
+    const c = std.c;
+    const SockaddrIn = c.sockaddr.in;
+    const SockaddrIn6 = c.sockaddr.in6;
+    const SockaddrStorage = c.sockaddr.storage;
+    const Addrinfo = c.addrinfo;
+    const Timeval = extern struct { tv_sec: i64, tv_usec: i64 };
+    const FdSet = extern struct { __nfds: usize = 0, __fds: [1024]c_int = @splat(0) };
+
+    const C = struct {
+        extern "c" fn socket(domain: c_int, sock_type: c_int, protocol: c_int) c_int;
+        extern "c" fn bind(fd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
+        extern "c" fn listen(fd: c_int, backlog: c_int) c_int;
+        extern "c" fn connect(fd: c_int, addr: *const anyopaque, addrlen: u32) c_int;
+        extern "c" fn accept(fd: c_int, addr: ?*anyopaque, addrlen: ?*u32) c_int;
+        extern "c" fn accept4(fd: c_int, addr: ?*anyopaque, addrlen: ?*u32, flags: c_int) c_int;
+        extern "c" fn getsockname(fd: c_int, addr: *anyopaque, addrlen: *u32) c_int;
+        extern "c" fn getpeername(fd: c_int, addr: *anyopaque, addrlen: *u32) c_int;
+        extern "c" fn send(fd: c_int, buf: [*]const u8, len: usize, flags: c_int) isize;
+        extern "c" fn sendto(fd: c_int, buf: [*]const u8, len: usize, flags: c_int, addr: ?*const anyopaque, addrlen: u32) isize;
+        extern "c" fn sendmsg(fd: c_int, msg: *const c.msghdr_const, flags: c_int) isize;
+        extern "c" fn recv(fd: c_int, buf: [*]u8, len: usize, flags: c_int) isize;
+        extern "c" fn recvfrom(fd: c_int, buf: [*]u8, len: usize, flags: c_int, addr: ?*anyopaque, addrlen: ?*u32) isize;
+        extern "c" fn recvmsg(fd: c_int, msg: *c.msghdr, flags: c_int) isize;
+        extern "c" fn shutdown(fd: c_int, how: c_int) c_int;
+        extern "c" fn getsockopt(fd: c_int, level: c_int, optname: c_int, optval: *anyopaque, optlen: *u32) c_int;
+        extern "c" fn setsockopt(fd: c_int, level: c_int, optname: c_int, optval: *const anyopaque, optlen: u32) c_int;
+        extern "c" fn poll(fds: [*]c.pollfd, nfds: usize, timeout: c_int) c_int;
+        extern "c" fn select(nfds: c_int, rfds: ?*FdSet, wfds: ?*FdSet, efds: ?*FdSet, tv: ?*Timeval) c_int;
+        extern "c" fn fcntl(fd: c_int, cmd: c_int, ...) c_int;
+        extern "c" fn ioctl(fd: c_int, req: c_int, ...) c_int;
+        extern "c" fn close(fd: c_int) c_int;
+        extern "c" fn fstat(fd: c_int, st: *c.Stat) c_int;
+        extern "c" fn getaddrinfo(node: ?[*:0]const u8, serv: ?[*:0]const u8, hints: ?*const Addrinfo, res: *?*Addrinfo) c_int;
+        extern "c" fn freeaddrinfo(res: ?*Addrinfo) void;
+        extern "c" fn getnameinfo(sa: *const anyopaque, salen: u32, host: ?[*]u8, hostlen: u32, serv: ?[*]u8, servlen: u32, flags: c_int) c_int;
+        extern "c" fn gai_strerror(err: c_int) [*:0]const u8;
+        extern "c" fn htons(v: u16) u16;
+        extern "c" fn ntohs(v: u16) u16;
+        extern "c" fn inet_pton(af: c_int, src: [*:0]const u8, dst: *anyopaque) c_int;
+    };
+
+    const FIONREAD: c_int = 1;
+    const FIONBIO: c_int = 2;
+
+    // 1. POSIX TCP IPv4: socket, options, bind, getsockname, listen, non-blocking connect,
+    //    accept4(SOCK_NONBLOCK), getpeername, send/recv (MSG_PEEK, MSG_WAITALL, sendmsg/recvmsg),
+    //    SO_RCVTIMEO, poll, select, fcntl, ioctl, shutdown, fstat.
+    {
+        const srv = C.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.CLOEXEC, 0);
+        try testing.expect(srv >= 3);
+        defer _ = C.close(srv);
+
+        // fstat identifies socket mode (S_IFSOCK).
+        var st: c.Stat = undefined;
+        try testing.expectEqual(@as(c_int, 0), C.fstat(srv, &st));
+        try testing.expect(c.S.ISSOCK(st.mode));
+
+        // getsockname on unbound socket returns 0.0.0.0:0.
+        var unbound_sa: SockaddrIn = undefined;
+        var unbound_len: u32 = @sizeOf(SockaddrIn);
+        try testing.expectEqual(@as(c_int, 0), C.getsockname(srv, &unbound_sa, &unbound_len));
+        try testing.expectEqual(@as(u16, c.AF.INET), unbound_sa.family);
+        try testing.expectEqual(@as(u16, 0), unbound_sa.port);
+
+        // Socket options get/set.
+        var oval: c_int = 1;
+        var olen: u32 = @sizeOf(c_int);
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(srv, c.SOL.SOCKET, c.SO.REUSEADDR, &oval, @sizeOf(c_int)));
+        oval = 0;
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.SOCKET, c.SO.TYPE, &oval, &olen));
+        try testing.expectEqual(@as(c_int, c.SOCK.STREAM), oval);
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.SOCKET, c.SO.DOMAIN, &oval, &olen));
+        try testing.expectEqual(@as(c_int, c.AF.INET), oval);
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.SOCKET, c.SO.PROTOCOL, &oval, &olen));
+        try testing.expectEqual(@as(c_int, c.IPPROTO.TCP), oval);
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.SOCKET, c.SO.ACCEPTCONN, &oval, &olen));
+        try testing.expectEqual(@as(c_int, 0), oval);
+
+        oval = 1;
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(srv, c.SOL.SOCKET, c.SO.KEEPALIVE, &oval, @sizeOf(c_int)));
+        oval = 0;
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.SOCKET, c.SO.KEEPALIVE, &oval, &olen));
+        try testing.expectEqual(@as(c_int, 1), oval);
+
+        var ttl: c_int = 42;
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(srv, c.SOL.IP, c.IP.TTL, &ttl, @sizeOf(c_int)));
+        ttl = 0;
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.IP, c.IP.TTL, &ttl, &olen));
+        try testing.expectEqual(@as(c_int, 42), ttl);
+
+        var ka_idle: c_int = 30;
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(srv, c.SOL.TCP, c.TCP.KEEPIDLE, &ka_idle, @sizeOf(c_int)));
+        ka_idle = 0;
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.TCP, c.TCP.KEEPIDLE, &ka_idle, &olen));
+        try testing.expectEqual(@as(c_int, 30), ka_idle);
+
+        var ka_intvl: c_int = 10;
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(srv, c.SOL.TCP, c.TCP.KEEPINTVL, &ka_intvl, @sizeOf(c_int)));
+        ka_intvl = 0;
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.TCP, c.TCP.KEEPINTVL, &ka_intvl, &olen));
+        try testing.expectEqual(@as(c_int, 10), ka_intvl);
+
+        var ka_cnt: c_int = 5;
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(srv, c.SOL.TCP, c.TCP.KEEPCNT, &ka_cnt, @sizeOf(c_int)));
+        ka_cnt = 0;
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.TCP, c.TCP.KEEPCNT, &ka_cnt, &olen));
+        try testing.expectEqual(@as(c_int, 5), ka_cnt);
+
+        var buf_sz: c_int = 65536;
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(srv, c.SOL.SOCKET, c.SO.RCVBUF, &buf_sz, @sizeOf(c_int)));
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(srv, c.SOL.SOCKET, c.SO.SNDBUF, &buf_sz, @sizeOf(c_int)));
+        var got_buf: c_int = 0;
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.SOCKET, c.SO.RCVBUF, &got_buf, &olen));
+        try testing.expect(got_buf > 0);
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.SOCKET, c.SO.SNDBUF, &got_buf, &olen));
+        try testing.expect(got_buf > 0);
+
+        // Bind to 127.0.0.1:0 & listen.
+        var sin: SockaddrIn = .{ .family = c.AF.INET, .port = 0, .addr = 0 };
+        try testing.expectEqual(@as(c_int, 1), C.inet_pton(c.AF.INET, "127.0.0.1", &sin.addr));
+        try testing.expectEqual(@as(c_int, 0), C.bind(srv, &sin, @sizeOf(SockaddrIn)));
+        var slen: u32 = @sizeOf(SockaddrIn);
+        try testing.expectEqual(@as(c_int, 0), C.getsockname(srv, &sin, &slen));
+        try testing.expect(C.ntohs(sin.port) != 0);
+        try testing.expectEqual(@as(c_int, 0), C.listen(srv, 16));
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(srv, c.SOL.SOCKET, c.SO.ACCEPTCONN, &oval, &olen));
+        try testing.expectEqual(@as(c_int, 1), oval);
+
+        // Idle listening socket polled for POLLIN | POLLOUT must time out (no fabricated POLLHUP).
+        var idle_lpfd = [1]c.pollfd{.{ .fd = srv, .events = c.POLL.IN | c.POLL.OUT, .revents = 0 }};
+        try testing.expectEqual(@as(c_int, 0), C.poll(&idle_lpfd, 1, 5));
+        try testing.expectEqual(@as(i16, 0), idle_lpfd[0].revents);
+
+        // Non-blocking connect + poll(POLLIN) must not report spurious POLLIN; poll(POLLOUT) + SO_ERROR == 0.
+        const cli = C.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.NONBLOCK, 0);
+        try testing.expect(cli >= 3);
+        defer _ = C.close(cli);
+
+        const crc = C.connect(cli, &sin, @sizeOf(SockaddrIn));
+        if (crc != 0) {
+            try testing.expectEqual(@as(c_int, @backingInt(c.E.INPROGRESS)), c._errno().*);
+            var cpfd_in = [1]c.pollfd{.{ .fd = cli, .events = c.POLL.IN, .revents = 0 }};
+            try testing.expectEqual(@as(c_int, 0), C.poll(&cpfd_in, 1, 10));
+            var cpfd = [1]c.pollfd{.{ .fd = cli, .events = c.POLL.OUT, .revents = 0 }};
+            try testing.expectEqual(@as(c_int, 1), C.poll(&cpfd, 1, 2000));
+            try testing.expect((cpfd[0].revents & c.POLL.OUT) != 0);
+        }
+        var so_err: c_int = -1;
+        olen = @sizeOf(c_int);
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(cli, c.SOL.SOCKET, c.SO.ERROR, &so_err, &olen));
+        try testing.expectEqual(@as(c_int, 0), so_err);
+        // getsockopt with truncated buffer reports actual bytes stored.
+        var tiny_opt: [1]u8 = .{0};
+        var tiny_len: u32 = 1;
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(cli, c.SOL.SOCKET, c.SO.TYPE, &tiny_opt, &tiny_len));
+        try testing.expectEqual(@as(u32, 1), tiny_len);
+
+        // Clear O_NONBLOCK on cli via fcntl(F_SETFL).
+        const fl = C.fcntl(cli, c.F.GETFL);
+        try testing.expect(fl >= 0);
+        try testing.expectEqual(@as(c_int, 0), C.fcntl(cli, c.F.SETFL, fl & ~@as(c_int, 4)));
+
+        // poll(POLLIN) on listening socket detects incoming client.
+        var lpfd = [1]c.pollfd{.{ .fd = srv, .events = c.POLL.IN, .revents = 0 }};
+        try testing.expectEqual(@as(c_int, 1), C.poll(&lpfd, 1, 2000));
+        try testing.expect((lpfd[0].revents & c.POLL.IN) != 0);
+
+        // accept with non-null addr and null addrlen must fail with EINVAL.
+        var bad_peer: SockaddrIn = undefined;
+        try testing.expectEqual(@as(c_int, -1), C.accept(srv, &bad_peer, null));
+        try testing.expectEqual(@as(c_int, @backingInt(c.E.INVAL)), c._errno().*);
+
+        // accept4(..., SOCK_NONBLOCK) returns connected non-blocking socket + peer address.
+        var peer_sa: SockaddrIn = undefined;
+        var peer_len: u32 = @sizeOf(SockaddrIn);
+        const acc = C.accept4(srv, &peer_sa, &peer_len, c.SOCK.NONBLOCK);
+        try testing.expect(acc >= 3);
+        defer _ = C.close(acc);
+        try testing.expectEqual(@as(u16, c.AF.INET), peer_sa.family);
+        try testing.expect(C.ntohs(peer_sa.port) != 0);
+
+        var remote_sa: SockaddrIn = undefined;
+        var remote_len: u32 = @sizeOf(SockaddrIn);
+        try testing.expectEqual(@as(c_int, 0), C.getpeername(cli, &remote_sa, &remote_len));
+        try testing.expectEqual(sin.port, remote_sa.port);
+
+        // Non-blocking recv on idle acc returns -1 with EAGAIN.
+        var tmp_buf: [32]u8 = undefined;
+        try testing.expectEqual(@as(isize, -1), C.recv(acc, &tmp_buf, tmp_buf.len, 0));
+        try testing.expectEqual(@as(c_int, @backingInt(c.E.AGAIN)), c._errno().*);
+
+        // Clear non-blocking via ioctl(FIONBIO, 0) and test SO_RCVTIMEO timeout -> EAGAIN.
+        var nb_zero: c_int = 0;
+        try testing.expectEqual(@as(c_int, 0), C.ioctl(acc, FIONBIO, &nb_zero));
+        var rcv_tv: Timeval = .{ .tv_sec = 0, .tv_usec = 10_000 };
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(acc, c.SOL.SOCKET, c.SO.RCVTIMEO, &rcv_tv, @sizeOf(Timeval)));
+        var got_tv: Timeval = .{ .tv_sec = 99, .tv_usec = 99 };
+        var tv_len: u32 = @sizeOf(Timeval);
+        try testing.expectEqual(@as(c_int, 0), C.getsockopt(acc, c.SOL.SOCKET, c.SO.RCVTIMEO, &got_tv, &tv_len));
+        try testing.expectEqual(@as(i64, 10_000), got_tv.tv_usec);
+        try testing.expectEqual(@as(isize, -1), C.recv(acc, &tmp_buf, tmp_buf.len, 0));
+        try testing.expectEqual(@as(c_int, @backingInt(c.E.AGAIN)), c._errno().*);
+        rcv_tv = .{ .tv_sec = 0, .tv_usec = 0 };
+        try testing.expectEqual(@as(c_int, 0), C.setsockopt(acc, c.SOL.SOCKET, c.SO.RCVTIMEO, &rcv_tv, @sizeOf(Timeval)));
+
+        // sendmsg scatter-gather -> select() -> FIONREAD -> recv(MSG_PEEK) -> recvmsg.
+        const part1 = "posix-";
+        const part2 = "sockets!";
+        var s_iovs = [2]std.posix.iovec_const{
+            .{ .base = part1.ptr, .len = part1.len },
+            .{ .base = part2.ptr, .len = part2.len },
+        };
+        const smsg: c.msghdr_const = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &s_iovs,
+            .iovlen = 2,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        try testing.expectEqual(@as(isize, 14), C.sendmsg(cli, &smsg, c.MSG.NOSIGNAL));
+
+        var rfds: FdSet = .{};
+        rfds.__fds[0] = acc;
+        rfds.__nfds = 1;
+        var efds: FdSet = .{};
+        efds.__fds[0] = acc;
+        efds.__nfds = 1;
+        var sel_tv: Timeval = .{ .tv_sec = 2, .tv_usec = 0 };
+        try testing.expectEqual(@as(c_int, 1), C.select(acc + 1, &rfds, null, &efds, &sel_tv));
+        try testing.expectEqual(@as(usize, 1), rfds.__nfds);
+        try testing.expectEqual(acc, rfds.__fds[0]);
+        try testing.expectEqual(@as(usize, 0), efds.__nfds);
+
+        var avail_bytes: c_int = 0;
+        try testing.expectEqual(@as(c_int, 0), C.ioctl(acc, FIONREAD, &avail_bytes));
+        try testing.expect(avail_bytes > 0 and avail_bytes <= 14);
+
+        const peeked = C.recv(acc, &tmp_buf, 14, c.MSG.PEEK | c.MSG.WAITALL);
+        try testing.expectEqual(@as(isize, 14), peeked);
+        try testing.expectEqualStrings("posix-sockets!", tmp_buf[0..14]);
+
+        var r1: [6]u8 = undefined;
+        var r2: [8]u8 = undefined;
+        var r_iovs = [2]std.posix.iovec{
+            .{ .base = &r1, .len = r1.len },
+            .{ .base = &r2, .len = r2.len },
+        };
+        var rmsg: c.msghdr = .{
+            .name = null,
+            .namelen = 0,
+            .iov = &r_iovs,
+            .iovlen = 2,
+            .control = null,
+            .controllen = 0,
+            .flags = 0,
+        };
+        try testing.expectEqual(@as(isize, 14), C.recvmsg(acc, &rmsg, c.MSG.WAITALL));
+        try testing.expectEqualStrings("posix-", &r1);
+        try testing.expectEqualStrings("sockets!", &r2);
+
+        // poll on invalid fd with events == 0 reports POLLNVAL; select with invalid fd in exceptfds returns EBADF.
+        comptime std.debug.assert(@sizeOf(c.sockaddr.un) == 16);
+        var bad_pfd = [1]c.pollfd{.{ .fd = 999, .events = 0, .revents = 0 }};
+        try testing.expectEqual(@as(c_int, 1), C.poll(&bad_pfd, 1, 0));
+        try testing.expect((bad_pfd[0].revents & c.POLL.NVAL) != 0);
+        var bad_efds: FdSet = .{};
+        bad_efds.__fds[0] = 999;
+        bad_efds.__nfds = 1;
+        var zero_tv: Timeval = .{ .tv_sec = 0, .tv_usec = 0 };
+        try testing.expectEqual(@as(c_int, -1), C.select(1000, null, null, &bad_efds, &zero_tv));
+        try testing.expectEqual(@as(c_int, @backingInt(c.E.BADF)), c._errno().*);
+
+        // Queued write + immediate shutdown(SHUT_WR) returns without blocking, and peer still receives data + EOF.
+        try testing.expectEqual(@as(isize, 5), C.send(cli, "final", 5, c.MSG.NOSIGNAL));
+        try testing.expectEqual(@as(c_int, 0), C.shutdown(cli, c.SHUT.WR));
+        try testing.expectEqual(@as(isize, 5), C.recv(acc, &tmp_buf, 5, c.MSG.WAITALL));
+        try testing.expectEqualStrings("final", tmp_buf[0..5]);
+        try testing.expectEqual(@as(isize, 0), C.recv(acc, &tmp_buf, tmp_buf.len, 0));
+        var half_pfd = [1]c.pollfd{.{ .fd = acc, .events = c.POLL.IN | c.POLL.OUT, .revents = 0 }};
+        try testing.expectEqual(@as(c_int, 1), C.poll(&half_pfd, 1, 100));
+        try testing.expect((half_pfd[0].revents & c.POLL.IN) != 0);
+        try testing.expect((half_pfd[0].revents & c.POLL.OUT) != 0);
+    }
+
+    // 1b. Non-blocking refused connect in select(writefds + exceptfds) must report only in writefds.
+    {
+        const probe = C.socket(c.AF.INET, c.SOCK.STREAM, 0);
+        try testing.expect(probe >= 3);
+        var unused_sin: SockaddrIn = .{ .family = c.AF.INET, .port = 0, .addr = 0 };
+        try testing.expectEqual(@as(c_int, 1), C.inet_pton(c.AF.INET, "127.0.0.1", &unused_sin.addr));
+        try testing.expectEqual(@as(c_int, 0), C.bind(probe, &unused_sin, @sizeOf(SockaddrIn)));
+        var ulen: u32 = @sizeOf(SockaddrIn);
+        try testing.expectEqual(@as(c_int, 0), C.getsockname(probe, &unused_sin, &ulen));
+        _ = C.close(probe);
+
+        const nb_cli = C.socket(c.AF.INET, c.SOCK.STREAM | c.SOCK.NONBLOCK, 0);
+        try testing.expect(nb_cli >= 3);
+        defer _ = C.close(nb_cli);
+        const crc = C.connect(nb_cli, &unused_sin, @sizeOf(SockaddrIn));
+        if (crc < 0 and c._errno().* == @as(c_int, @backingInt(c.E.INPROGRESS))) {
+            var wfds: FdSet = .{};
+            wfds.__fds[0] = nb_cli;
+            wfds.__nfds = 1;
+            var efds: FdSet = .{};
+            efds.__fds[0] = nb_cli;
+            efds.__nfds = 1;
+            var tv: Timeval = .{ .tv_sec = 2, .tv_usec = 0 };
+            try testing.expectEqual(@as(c_int, 1), C.select(nb_cli + 1, null, &wfds, &efds, &tv));
+            try testing.expectEqual(@as(usize, 1), wfds.__nfds);
+            try testing.expectEqual(@as(usize, 0), efds.__nfds);
+            var so_err: c_int = 0;
+            var so_err_len: u32 = @sizeOf(c_int);
+            try testing.expectEqual(@as(c_int, 0), C.getsockopt(nb_cli, c.SOL.SOCKET, c.SO.ERROR, &so_err, &so_err_len));
+            try testing.expectEqual(@as(c_int, @backingInt(c.E.CONNREFUSED)), so_err);
+        }
+    }
+
+    // 2. POSIX UDP IPv4 + IPv6: bind, sendto, recvfrom, MSG_PEEK, MSG_TRUNC, connect, disconnect(AF_UNSPEC),
+    //    zero-length read, shutdown(SHUT_WR), and reconnect cache invalidation.
+    {
+        const u_srv = C.socket(c.AF.INET, c.SOCK.DGRAM, c.IPPROTO.UDP);
+        const u_cli = C.socket(c.AF.INET, c.SOCK.DGRAM, 0);
+        try testing.expect(u_srv >= 3 and u_cli >= 3);
+        defer _ = C.close(u_srv);
+        defer _ = C.close(u_cli);
+
+        var sin: SockaddrIn = .{ .family = c.AF.INET, .port = 0, .addr = 0 };
+        try testing.expectEqual(@as(c_int, 1), C.inet_pton(c.AF.INET, "127.0.0.1", &sin.addr));
+        try testing.expectEqual(@as(c_int, 0), C.bind(u_srv, &sin, @sizeOf(SockaddrIn)));
+        var slen: u32 = @sizeOf(SockaddrIn);
+        try testing.expectEqual(@as(c_int, 0), C.getsockname(u_srv, &sin, &slen));
+        try testing.expect(C.ntohs(sin.port) != 0);
+
+        const dgram = "datagram-123456";
+        try testing.expectEqual(@as(isize, dgram.len), C.sendto(u_cli, dgram.ptr, dgram.len, 0, &sin, @sizeOf(SockaddrIn)));
+
+        // Zero-length read() on UDP fd must not consume the queued datagram.
+        var zero_buf: [1]u8 = undefined;
+        var zero_iov = std.os.wasi.iovec_t{ .base = &zero_buf, .len = 0 };
+        var zero_nr: usize = 99;
+        try testing.expectEqual(std.os.wasi.errno_t.SUCCESS, std.os.wasi.fd_read(u_srv, (&zero_iov)[0..1], 1, &zero_nr));
+        try testing.expectEqual(@as(usize, 0), zero_nr);
+
+        // recvfrom with non-null src_addr and null addrlen must fail with EINVAL.
+        var small_buf: [4]u8 = undefined;
+        var from_sa: SockaddrStorage = undefined;
+        try testing.expectEqual(@as(isize, -1), C.recvfrom(u_srv, &small_buf, small_buf.len, 0, &from_sa, null));
+        try testing.expectEqual(@as(c_int, @backingInt(c.E.INVAL)), c._errno().*);
+
+        // MSG_PEEK + MSG_TRUNC into a 4-byte buffer returns full datagram length (15) without consuming.
+        var from_len: u32 = @sizeOf(SockaddrStorage);
+        try testing.expectEqual(@as(isize, dgram.len), C.recvfrom(u_srv, &small_buf, small_buf.len, c.MSG.PEEK | c.MSG.TRUNC, &from_sa, &from_len));
+        try testing.expectEqualStrings("data", &small_buf);
+        try testing.expectEqual(@as(u16, c.AF.INET), from_sa.family);
+
+        // Full recvfrom consumes datagram.
+        var full_buf: [32]u8 = undefined;
+        from_len = @sizeOf(SockaddrStorage);
+        try testing.expectEqual(@as(isize, dgram.len), C.recvfrom(u_srv, &full_buf, full_buf.len, 0, &from_sa, &from_len));
+        try testing.expectEqualStrings(dgram, full_buf[0..dgram.len]);
+
+        // Connected UDP: connect -> getpeername -> send -> recv -> disconnect via AF_UNSPEC -> shutdown(SHUT_WR).
+        try testing.expectEqual(@as(c_int, 0), C.connect(u_cli, &sin, @sizeOf(SockaddrIn)));
+        var peer_u: SockaddrIn = undefined;
+        var peer_ulen: u32 = @sizeOf(SockaddrIn);
+        try testing.expectEqual(@as(c_int, 0), C.getpeername(u_cli, &peer_u, &peer_ulen));
+        try testing.expectEqual(sin.port, peer_u.port);
+
+        const d2 = "connected-udp";
+        try testing.expectEqual(@as(isize, d2.len), C.send(u_cli, d2.ptr, d2.len, 0));
+        try testing.expectEqual(@as(isize, d2.len), C.recv(u_srv, &full_buf, full_buf.len, 0));
+        try testing.expectEqualStrings(d2, full_buf[0..d2.len]);
+
+        // Verify shutdown(SHUT_WR) blocks subsequent UDP sends with EPIPE.
+        try testing.expectEqual(@as(c_int, 0), C.shutdown(u_cli, c.SHUT.WR));
+        try testing.expectEqual(@as(isize, -1), C.send(u_cli, d2.ptr, d2.len, 0));
+        try testing.expectEqual(@as(c_int, @backingInt(c.E.PIPE)), c._errno().*);
+
+        var unspec: SockaddrIn = .{ .family = c.AF.UNSPEC, .port = 0, .addr = 0 };
+        try testing.expectEqual(@as(c_int, 0), C.connect(u_cli, &unspec, @sizeOf(SockaddrIn)));
+        try testing.expectEqual(@as(c_int, -1), C.getpeername(u_cli, &peer_u, &peer_ulen));
+        try testing.expectEqual(@as(c_int, @backingInt(c.E.NOTCONN)), c._errno().*);
+
+        // IPv6 UDP + IPV6_V6ONLY option check.
+        const udp6 = C.socket(c.AF.INET6, c.SOCK.DGRAM, 0);
+        if (udp6 >= 3) {
+            defer _ = C.close(udp6);
+            var v6only: c_int = 0;
+            var v6len: u32 = @sizeOf(c_int);
+            try testing.expectEqual(@as(c_int, 0), C.getsockopt(udp6, c.SOL.IPV6, c.IPV6.V6ONLY, &v6only, &v6len));
+            try testing.expectEqual(@as(c_int, 1), v6only);
+            var hops: c_int = 33;
+            try testing.expectEqual(@as(c_int, 0), C.setsockopt(udp6, c.SOL.IPV6, c.IPV6.UNICAST_HOPS, &hops, @sizeOf(c_int)));
+            hops = 0;
+            try testing.expectEqual(@as(c_int, 0), C.getsockopt(udp6, c.SOL.IPV6, c.IPV6.UNICAST_HOPS, &hops, &v6len));
+            try testing.expectEqual(@as(c_int, 33), hops);
+        }
+    }
+
+    // 3. POSIX DNS: getaddrinfo, freeaddrinfo, getnameinfo, gai_strerror
+    {
+        var hints = std.mem.zeroes(Addrinfo);
+        hints.flags = .{ .NUMERICHOST = true, .NUMERICSERV = true, .CANONNAME = true };
+        hints.family = c.AF.INET;
+        hints.socktype = c.SOCK.STREAM;
+        var res: ?*Addrinfo = null;
+        try testing.expectEqual(@as(c_int, 0), C.getaddrinfo("127.0.0.1", "8080", &hints, &res));
+        defer C.freeaddrinfo(res);
+        const ai = res orelse return error.UnexpectedNull;
+        try testing.expectEqual(@as(c_int, c.AF.INET), ai.family);
+        try testing.expectEqual(@as(c_int, c.SOCK.STREAM), ai.socktype);
+        try testing.expectEqual(@as(c_int, c.IPPROTO.TCP), ai.protocol);
+        try testing.expectEqual(@as(u32, @sizeOf(SockaddrIn)), ai.addrlen);
+        try testing.expectEqualStrings("127.0.0.1", std.mem.span(ai.canonname.?));
+
+        var host_buf: [64]u8 = undefined;
+        var serv_buf: [16]u8 = undefined;
+        try testing.expectEqual(@as(c_int, 0), C.getnameinfo(
+            ai.addr.?,
+            ai.addrlen,
+            &host_buf,
+            host_buf.len,
+            &serv_buf,
+            serv_buf.len,
+            @bitCast(c.NI{ .NUMERICHOST = true, .NUMERICSERV = true }),
+        ));
+        try testing.expectEqualStrings("127.0.0.1", std.mem.sliceTo(&host_buf, 0));
+        try testing.expectEqualStrings("8080", std.mem.sliceTo(&serv_buf, 0));
+
+        // IPv6 literal with %scope_id and TCP service name "http" -> port 80;
+        // getnameinfo preserves %scope_id and formats "http" when NI_NUMERICSERV is omitted.
+        var h6 = std.mem.zeroes(Addrinfo);
+        h6.family = c.AF.INET6;
+        h6.socktype = c.SOCK.STREAM;
+        var res6: ?*Addrinfo = null;
+        try testing.expectEqual(@as(c_int, 0), C.getaddrinfo("fe80::1%7", "http", &h6, &res6));
+        defer C.freeaddrinfo(res6);
+        const ai6 = res6 orelse return error.UnexpectedNull;
+        const sa6: *const SockaddrIn6 = @ptrCast(@alignCast(ai6.addr.?));
+        try testing.expectEqual(@as(u16, 80), C.ntohs(sa6.port));
+        try testing.expectEqual(@as(u32, 7), sa6.scope_id);
+        try testing.expectEqual(@as(c_int, 0), C.getnameinfo(
+            ai6.addr.?,
+            ai6.addrlen,
+            &host_buf,
+            host_buf.len,
+            &serv_buf,
+            serv_buf.len,
+            @bitCast(c.NI{ .NUMERICHOST = true, .NUMERICSCOPE = true }),
+        ));
+        try testing.expectEqualStrings("fe80::1%7", std.mem.sliceTo(&host_buf, 0));
+        try testing.expectEqualStrings("http", std.mem.sliceTo(&serv_buf, 0));
+
+        // Malformed %scope_id and incompatible service/socktype (ssh + SOCK_DGRAM) must fail cleanly.
+        var res_inv: ?*Addrinfo = null;
+        try testing.expectEqual(@as(c_int, @backingInt(c.EAI.NONAME)), C.getaddrinfo("fe80::1%bad", null, &h6, &res_inv));
+        var h_udp = std.mem.zeroes(Addrinfo);
+        h_udp.socktype = c.SOCK.DGRAM;
+        try testing.expectEqual(@as(c_int, @backingInt(c.EAI.SERVICE)), C.getaddrinfo("127.0.0.1", "ssh", &h_udp, &res_inv));
+
+        // Invalid UTF-8 hostname must return EAI_NONAME without trapping.
+        const bad_utf8_host = [_:0]u8{ 'b', 'a', 'd', 0xff, 0xfe };
+        try testing.expectEqual(@as(c_int, @backingInt(c.EAI.NONAME)), C.getaddrinfo(&bad_utf8_host, null, null, &res_inv));
+
+        // Hostname lookup ("localhost") via wasi:sockets/ip-name-lookup@0.3.0.
+        var h_dns = std.mem.zeroes(Addrinfo);
+        h_dns.family = c.AF.UNSPEC;
+        h_dns.socktype = c.SOCK.STREAM;
+        h_dns.flags = .{ .CANONNAME = true };
+        var res_dns: ?*Addrinfo = null;
+        try testing.expectEqual(@as(c_int, 0), C.getaddrinfo("localhost", "9000", &h_dns, &res_dns));
+        defer C.freeaddrinfo(res_dns);
+        try testing.expect(res_dns != null);
+        try testing.expectEqualStrings("localhost", std.mem.span(res_dns.?.canonname.?));
+
+        // AI_NUMERICHOST rejects non-numeric hostname with EAI_NONAME.
+        var h_bad = std.mem.zeroes(Addrinfo);
+        h_bad.flags = .{ .NUMERICHOST = true };
+        var res_bad: ?*Addrinfo = null;
+        try testing.expectEqual(@as(c_int, @backingInt(c.EAI.NONAME)), C.getaddrinfo("localhost", null, &h_bad, &res_bad));
+        try testing.expect(std.mem.span(C.gai_strerror(@backingInt(c.EAI.NONAME))).len > 0);
+        try testing.expectEqualStrings("Success", std.mem.span(C.gai_strerror(0)));
+    }
 }

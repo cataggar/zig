@@ -177,6 +177,7 @@ comptime {
         _ = @import("c/wasi_sources.zig");
         if (builtin.os.tag == .wasip3) {
             _ = @import("c/wasi_coop_threads.zig");
+            _ = @import("c/wasi_sockets.zig");
         } else {
             _ = @import("c/wasi_thread_stub.zig");
         }
