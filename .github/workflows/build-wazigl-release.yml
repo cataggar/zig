@@ -31,21 +31,20 @@ jobs:
       - name: Determine release metadata
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          case "$TAG" in
-            v*-wazigl.*)
-              ;;
-            *)
-              echo "ERROR: Tag '$TAG' must match v*-wazigl.*" >&2
-              exit 1
-              ;;
-          esac
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-wazigl\.[0-9A-Za-z._-]+$ ]]; then
+            echo "ERROR: Tag '$TAG' must match v<semver>-wazigl.<suffix>" >&2
+            exit 1
+          fi
           VERSION_STRING="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version_string=${VERSION_STRING}" >> "$GITHUB_OUTPUT"
@@ -80,8 +79,9 @@ jobs:
           esac
           ZIG_URL="https://github.com/cataggar/zig/releases/download/v${ZIG_VERSION}/zig-${HOST_ARCH}-linux-${ZIG_VERSION}.tar.xz"
           curl -sSfL "$ZIG_URL" | tar -xJ -C "$RUNNER_TEMP"
+          # Exclude LLVM's bin/ toolchain binaries (only include/ and lib/ are linked by Zig).
           LLVM_URL="https://github.com/cataggar/llvm/releases/download/llvm-zig-${LLVM_VERSION}/llvm-zig-${LLVM_VERSION}-${HOST_ARCH}-linux.tar.xz"
-          curl -sSfL "$LLVM_URL" | tar -xJ -C "$RUNNER_TEMP"
+          curl -sSfL "$LLVM_URL" | tar -xJ -C "$RUNNER_TEMP" --exclude='*/bin' --exclude='*/bin/*'
           echo "HOST_ARCH=${HOST_ARCH}" >> "$GITHUB_ENV"
           echo "CROSS_ARCH=${CROSS_ARCH}" >> "$GITHUB_ENV"
           echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
@@ -109,7 +109,7 @@ jobs:
             -Dno-langref \
             -Dversion-string="${ZIG_VERSION}"
 
-          # Build and package native-arch Linux bundle, then free its unpacked LLVM prefix.
+          # Build native-arch Linux bundle, free LLVM immediately, then package.
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3-host/bin/zig" build \
             --prefix "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" \
             --search-prefix "$HOST_LLVM_PREFIX" \
@@ -123,6 +123,7 @@ jobs:
             -Dstrip \
             -Dno-langref \
             -Dversion-string="${VERSION_STRING}"
+          rm -rf "$HOST_LLVM_PREFIX"
 
           python3 scripts/package_native_bundle.py \
             --flavor wazigl \
@@ -130,11 +131,11 @@ jobs:
             --version "${VERSION_STRING}" \
             --stage-prefix "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" \
             --out-dir dist
-          rm -rf "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" "$HOST_LLVM_PREFIX"
+          rm -rf "$RUNNER_TEMP/stage3-${NATIVE_TARGET}"
 
-          # Download sibling-arch LLVM archive, build, package, and clean up.
+          # Download sibling-arch LLVM (lib/ + include/ only), build, free LLVM, then package.
           CROSS_LLVM_URL="https://github.com/cataggar/llvm/releases/download/llvm-zig-${LLVM_VERSION}/llvm-zig-${LLVM_VERSION}-${CROSS_TARGET}.tar.xz"
-          curl -sSfL "$CROSS_LLVM_URL" | tar -xJ -C "$RUNNER_TEMP"
+          curl -sSfL "$CROSS_LLVM_URL" | tar -xJ -C "$RUNNER_TEMP" --exclude='*/bin' --exclude='*/bin/*'
           CROSS_LLVM_PREFIX="$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${CROSS_TARGET}"
 
           ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3-host/bin/zig" build \
@@ -150,6 +151,7 @@ jobs:
             -Dstrip \
             -Dno-langref \
             -Dversion-string="${VERSION_STRING}"
+          rm -rf "$CROSS_LLVM_PREFIX" "$RUNNER_TEMP/stage3-host"
 
           python3 scripts/package_native_bundle.py \
             --flavor wazigl \
@@ -157,7 +159,7 @@ jobs:
             --version "${VERSION_STRING}" \
             --stage-prefix "$RUNNER_TEMP/stage3-${CROSS_TARGET}" \
             --out-dir dist
-          rm -rf "$RUNNER_TEMP/stage3-${CROSS_TARGET}" "$CROSS_LLVM_PREFIX" "$RUNNER_TEMP/stage3-host"
+          rm -rf "$RUNNER_TEMP/stage3-${CROSS_TARGET}"
           ls -lh "dist/wazigl-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazigl-aarch64-linux-${VERSION_STRING}.tar.zst"
 
       - name: Smoke-test native Linux wazigl
@@ -328,7 +330,14 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo rm -rf /Applications/Xcode_14*.app /Applications/Xcode_15*.app /Applications/Xcode_16.[0-3]*.app 2>/dev/null || true
+          ACTIVE_XCODE="$(xcode-select -p 2>/dev/null || true)"
+          for app in /Applications/Xcode_*.app; do
+            [ -e "$app" ] || continue
+            case "$ACTIVE_XCODE" in
+              "$app"*) continue ;;
+            esac
+            sudo rm -rf "$app" 2>/dev/null || true
+          done
           sudo rm -rf /Library/Developer/CoreSimulator ~/Library/Developer/CoreSimulator /Users/runner/Library/Android 2>/dev/null || true
           if ! command -v zstd >/dev/null 2>&1; then
             brew install zstd
@@ -352,8 +361,9 @@ jobs:
           curl -sSfL "$ZIG_URL" | tar -xJ -C "$RUNNER_TEMP"
           echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-macos-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
 
+          # Exclude LLVM's bin/ toolchain binaries (only include/ and lib/ are linked by Zig).
           LLVM_URL="https://github.com/cataggar/llvm/releases/download/llvm-zig-${LLVM_VERSION}/llvm-zig-${LLVM_VERSION}-${{ matrix.target }}.tar.xz"
-          curl -sSfL "$LLVM_URL" | tar -xJ -C "$RUNNER_TEMP"
+          curl -sSfL "$LLVM_URL" | tar -xJ -C "$RUNNER_TEMP" --exclude='*/bin' --exclude='*/bin/*'
           echo "LLVM_PREFIX=$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${{ matrix.target }}" >> "$GITHUB_ENV"
 
       - name: Build macOS wazigl (${{ matrix.target }})
@@ -366,7 +376,7 @@ jobs:
           ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
             --prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
             --search-prefix "$LLVM_PREFIX" \
-            --maxrss 8000000000 \
+            --maxrss 6000000000 \
             -Dtarget="${{ matrix.target }}" \
             -Dcpu=baseline \
             -Dflat \
@@ -377,6 +387,7 @@ jobs:
             -Dstrip \
             -Dno-langref \
             -Dversion-string="${VERSION_STRING}"
+          rm -rf "$LLVM_PREFIX"
 
       - name: Package .tar.zst bundle
         shell: bash
@@ -390,6 +401,7 @@ jobs:
             --version "${VERSION_STRING}" \
             --stage-prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
             --out-dir dist
+          rm -rf "$RUNNER_TEMP/stage3-${{ matrix.target }}"
           ls -lh "dist/wazigl-${{ matrix.target }}-${VERSION_STRING}.tar.zst"
 
       - name: Smoke-test native macOS wazigl
@@ -514,7 +526,9 @@ jobs:
           Invoke-WebRequest -Uri $llvmUrl -OutFile "$env:RUNNER_TEMP\llvm.zip"
           Expand-Archive -Path "$env:RUNNER_TEMP\llvm.zip" -DestinationPath "$env:RUNNER_TEMP" -Force
           Remove-Item "$env:RUNNER_TEMP\llvm.zip"
-          "LLVM_PREFIX=$env:RUNNER_TEMP\llvm-zig-$env:LLVM_VERSION-x86_64-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Append
+          $llvmPrefix = "$env:RUNNER_TEMP\llvm-zig-$env:LLVM_VERSION-x86_64-windows-msvc"
+          Remove-Item -Recurse -Force "$llvmPrefix\bin" -ErrorAction SilentlyContinue
+          "LLVM_PREFIX=$llvmPrefix" | Out-File -FilePath $env:GITHUB_ENV -Append
 
       - name: Build Windows wazigl (x86_64-windows)
         shell: pwsh
@@ -537,6 +551,7 @@ jobs:
             -Dno-langref `
             -Dversion-string="$versionString"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $env:LLVM_PREFIX -ErrorAction SilentlyContinue
 
       - name: Package .zip bundle and smoke-test Windows wazigl
         shell: pwsh
@@ -553,6 +568,7 @@ jobs:
             --stage-prefix "$stagePrefix" `
             --out-dir dist
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item -Recurse -Force $stagePrefix -ErrorAction SilentlyContinue
 
           $archive = "dist\wazigl-x86_64-windows-$versionString.zip"
           Get-Item $archive | Format-List
@@ -576,6 +592,11 @@ jobs:
               throw "Unexpected version: '$actualVer' != '$versionString'"
             }
 
+            $envOut = (& $waziglBin env | Out-String)
+            if ($LASTEXITCODE -ne 0 -or -not $envOut.Contains("wazigl-x86_64-windows-$versionString")) {
+              throw "Unexpected env output: $envOut"
+            }
+
             @'
           #include <stdint.h>
           #include <stdlib.h>
@@ -596,6 +617,42 @@ jobs:
             $out = (& .\smoke.exe 2>&1 | Out-String).Trim()
             if ($LASTEXITCODE -ne 0 -or $out -ne "wazigl windows smoke ok") {
               throw "Unexpected smoke output: '$out'"
+            }
+
+            New-Item -ItemType Directory -Path "proj\src" | Out-Null
+            @'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              const target = b.standardTargetOptions(.{});
+              const optimize = b.standardOptimizeOption(.{});
+              const exe = b.addExecutable(.{
+                  .name = "hello",
+                  .root_module = b.createModule(.{
+                      .root_source_file = b.path("src/main.zig"),
+                      .target = target,
+                      .optimize = optimize,
+                  }),
+              });
+              b.installArtifact(exe);
+          }
+          '@ | Set-Content -Encoding ascii proj\build.zig
+            @'
+          const std = @import("std");
+          pub fn main() void {
+              std.debug.print("wazigl windows build ok\n", .{});
+          }
+          '@ | Set-Content -Encoding ascii proj\src\main.zig
+
+            Push-Location proj
+            try {
+              & $waziglBin build -Doptimize=ReleaseSafe
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $buildOut = (& .\zig-out\bin\hello.exe 2>&1 | Out-String).Trim()
+              if ($LASTEXITCODE -ne 0 -or $buildOut -ne "wazigl windows build ok") {
+                throw "Unexpected build output: '$buildOut'"
+              }
+            } finally {
+              Pop-Location
             }
 
             & $waziglBin build-exe smoke.zig helper.c -lc -fllvm -O ReleaseSafe -target wasm32-wasi -femit-bin=smoke_wasi.wasm
@@ -633,8 +690,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          curl -fsSL https://raw.githubusercontent.com/cataggar/ghr/main/install.sh \
-            | GHR_VERSION="${{ env.GHR_VERSION }}" GHR_NO_PATH_ADD=1 sh
+          curl -fsSL "https://raw.githubusercontent.com/cataggar/ghr/${GHR_VERSION}/install.sh" \
+            | GHR_VERSION="${GHR_VERSION}" GHR_NO_PATH_ADD=1 sh
           export PATH="$HOME/.local/bin:$PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           ghr version

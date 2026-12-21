@@ -27,21 +27,20 @@ jobs:
       - name: Determine release metadata
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
           fi
-          case "$TAG" in
-            v*-wazigc.*)
-              ;;
-            *)
-              echo "ERROR: Tag '$TAG' must match v*-wazigc.*" >&2
-              exit 1
-              ;;
-          esac
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-wazigc\.[0-9A-Za-z._-]+$ ]]; then
+            echo "ERROR: Tag '$TAG' must match v<semver>-wazigc.<suffix>" >&2
+            exit 1
+          fi
           VERSION_STRING="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version_string=${VERSION_STRING}" >> "$GITHUB_OUTPUT"
@@ -57,8 +56,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          curl -fsSL https://raw.githubusercontent.com/cataggar/ghr/main/install.sh \
-            | GHR_VERSION="${{ env.GHR_VERSION }}" GHR_NO_PATH_ADD=1 sh
+          curl -fsSL "https://raw.githubusercontent.com/cataggar/ghr/${GHR_VERSION}/install.sh" \
+            | GHR_VERSION="${GHR_VERSION}" GHR_NO_PATH_ADD=1 sh
           export PATH="$HOME/.local/bin:$PATH"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           ghr version

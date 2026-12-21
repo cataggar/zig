@@ -76,10 +76,11 @@ done
 To build native `wazigl` with LLVM, Clang, and LLD statically linked in (requiring `llvm-zig-22.1.8-p1-<target>` from `cataggar/llvm` and a host Zig 0.17.1 binary `$HOST_ZIG`):
 
 ```sh
-# Linux (builds stage3-host first so static *-linux-musl uses this branch's lib/c):
+# Linux (builds stage3-host first so static *-linux-musl uses this branch's lib/c;
+# set $LLVM_DIR to the parent directory containing llvm-zig-22.1.8-p1-<target>):
 ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
   --prefix stage3-host \
-  --search-prefix "$HOST_LLVM_PREFIX" \
+  --search-prefix "$LLVM_DIR/llvm-zig-22.1.8-p1-x86_64-linux" \
   -Denable-llvm=true \
   -Dstatic-llvm \
   -Duse-zig-libcxx \
@@ -91,7 +92,7 @@ ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
 for TARGET in x86_64-linux aarch64-linux; do
   ZIG_LIB_DIR="$PWD/lib" ./stage3-host/bin/zig build \
     --prefix "stage3-${TARGET}" \
-    --search-prefix "$LLVM_PREFIX_FOR_${TARGET}" \
+    --search-prefix "$LLVM_DIR/llvm-zig-22.1.8-p1-${TARGET}" \
     -Dtarget="${TARGET}-musl" \
     -Dcpu=baseline \
     -Dflat \

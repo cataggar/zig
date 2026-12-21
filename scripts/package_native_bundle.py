@@ -349,7 +349,8 @@ def create_zip(staging_root: Path, bundle_name: str, archive_path: Path) -> None
                 zi = zipfile.ZipInfo(arcname, date_time=(1980, 1, 1, 0, 0, 0))
                 zi.compress_type = zipfile.ZIP_DEFLATED
                 zi.external_attr = (stat.S_IFREG | 0o644) << 16
-                zf.writestr(zi, path.read_bytes())
+                with path.open("rb") as src, zf.open(zi, mode="w") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
 
 
 def verify_bundle(archive_path: Path, flavor: str, target: str, version: str) -> list[str]:
