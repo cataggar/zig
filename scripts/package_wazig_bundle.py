@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Package wazig or wazigl with a Wasm-focused lib/ subset into <flavor>.tar.zst and <flavor>.tar.zst.ghr."""
+"""Package WASI wazig with a Wasm-focused lib/ subset into wazig.tar.zst and wazig.tar.zst.ghr."""
 
 from __future__ import annotations
 
@@ -9,12 +9,13 @@ import logging
 from pathlib import Path
 import shutil
 import subprocess
+import tarfile
 import tempfile
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 log = logging.getLogger(__name__)
 
-VALID_FLAVORS = ("wazig", "wazigl")
+VALID_FLAVORS = ("wazig",)
 
 REQUIRED_LIB_DIRS = (
     "std",
@@ -186,20 +187,6 @@ def stage_wasm_lib_subset(installed_lib_dir: Path, dest_lib_dir: Path) -> None:
 def create_tar_zst(staging_root: Path, flavor: str, archive_path: Path) -> None:
     """Create a deterministic .tar.zst archive with window size <= 8 MiB (wlog <= 23)."""
     archive_path.parent.mkdir(parents=True, exist_ok=True)
-    tar_cmd = [
-        "tar",
-        "--sort=name",
-        "--mtime=@0",
-        "--owner=0",
-        "--group=0",
-        "--numeric-owner",
-        "-C",
-        str(staging_root),
-        "-cf",
-        "-",
-        f"{flavor}.wasm",
-        "lib",
-    ]
     zstd_cmd = [
         "zstd",
         "-19",
@@ -209,15 +196,31 @@ def create_tar_zst(staging_root: Path, flavor: str, archive_path: Path) -> None:
         "-o",
         str(archive_path),
     ]
-    with subprocess.Popen(tar_cmd, stdout=subprocess.PIPE) as tar_proc:
-        assert tar_proc.stdout is not None
-        zstd_res = subprocess.run(zstd_cmd, stdin=tar_proc.stdout, check=False)
-        tar_proc.stdout.close()
-        tar_rc = tar_proc.wait()
-    if tar_rc != 0:
-        raise RuntimeError(f"tar exited with status {tar_rc}")
-    if zstd_res.returncode != 0:
-        raise RuntimeError(f"zstd exited with status {zstd_res.returncode}")
+
+    def reset_tarinfo(info: tarfile.TarInfo) -> tarfile.TarInfo:
+        info.uid = 0
+        info.gid = 0
+        info.uname = ""
+        info.gname = ""
+        info.mtime = 0
+        info.pax_headers = {}
+        return info
+
+    def add_sorted(tf: tarfile.TarFile, path: Path, arcname: str) -> None:
+        tf.add(path, arcname=arcname, recursive=False, filter=reset_tarinfo)
+        if path.is_dir() and not path.is_symlink():
+            for child in sorted(path.iterdir(), key=lambda p: p.name):
+                add_sorted(tf, child, f"{arcname}/{child.name}")
+
+    with subprocess.Popen(zstd_cmd, stdin=subprocess.PIPE) as zstd_proc:
+        assert zstd_proc.stdin is not None
+        with tarfile.open(fileobj=zstd_proc.stdin, mode="w|", format=tarfile.PAX_FORMAT) as tf:
+            for top_name in (f"{flavor}.wasm", "lib"):
+                add_sorted(tf, staging_root / top_name, top_name)
+        zstd_proc.stdin.close()
+        zstd_rc = zstd_proc.wait()
+    if zstd_rc != 0:
+        raise RuntimeError(f"zstd exited with status {zstd_rc}")
 
 
 def verify_bundle(archive_path: Path, sidecar_path: Path, flavor: str) -> list[str]:
@@ -266,9 +269,12 @@ def verify_bundle(archive_path: Path, sidecar_path: Path, flavor: str) -> list[s
 
 
 def package_bundle(flavor: str, stage_prefix: Path, out_dir: Path) -> tuple[Path, Path]:
-    """Stage and package <flavor>.tar.zst and <flavor>.tar.zst.ghr into out_dir."""
+    """Stage and package wazig.tar.zst and wazig.tar.zst.ghr into out_dir."""
     if flavor not in VALID_FLAVORS:
-        raise ValueError(f"Unsupported flavor {flavor!r}; expected one of {VALID_FLAVORS}")
+        raise ValueError(
+            f"Unsupported WASI flavor {flavor!r}; expected one of {VALID_FLAVORS} "
+            "(native wazigc/wazigl use scripts/package_native_bundle.py)"
+        )
 
     wasm_src = stage_prefix / "bin" / "zig.wasm"
     installed_lib_dir = stage_prefix / "lib" / "zig"
@@ -303,7 +309,12 @@ def package_bundle(flavor: str, stage_prefix: Path, out_dir: Path) -> tuple[Path
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--flavor", required=True, choices=VALID_FLAVORS, help="Release flavor (wazig or wazigl)")
+    parser.add_argument(
+        "--flavor",
+        default="wazig",
+        choices=VALID_FLAVORS,
+        help="WASI release flavor (wazig)",
+    )
     parser.add_argument(
         "--stage-prefix",
         required=True,
@@ -314,7 +325,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--out-dir",
         default=Path("dist"),
         type=Path,
-        help="Output directory for <flavor>.tar.zst and <flavor>.tar.zst.ghr",
+        help="Output directory for wazig.tar.zst and wazig.tar.zst.ghr",
     )
     return parser.parse_args(argv)
 

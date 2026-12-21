@@ -1,7 +1,7 @@
 //! WASI 0.3.3 cooperative threading (`🧵`) implementation of `pthread_*` for `wasip3`.
 //!
 //! Uses lazy activation inside `pthread_create` so single-threaded `-lc` binaries
-//! (including `wazig` and `wazigl`) that never call `pthread_create` emit zero
+//! (including `wazig`) that never call `pthread_create` emit zero
 //! `🧵` (`0x26..0x2d` / context slot 1) imports and run without
 //! `-W component-model-threading=y`.
 

@@ -1,0 +1,234 @@
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import package_native_bundle as pkg
+
+
+def make_fake_elf64(e_machine: int, *, with_interp: bool = False) -> bytes:
+    """Build a minimal ELF64 little-endian header with optional PT_INTERP program header."""
+    e_ident = b"\x7fELF\x02\x01\x01" + b"\x00" * 9
+    phentsize = 56
+    phdrs = [
+        # PT_LOAD = 1
+        struct.pack("<IIQQQQQQ", 1, 5, 0, 0x400000, 0x400000, 128, 128, 0x1000),
+    ]
+    if with_interp:
+        phdrs.append(struct.pack("<IIQQQQQQ", pkg.PT_INTERP, 4, 0, 0, 0, 16, 16, 1))
+    ehdr = pkg.ELF64_EHDR_STRUCT.pack(
+        e_ident,
+        pkg.ET_EXEC,
+        e_machine,
+        1,
+        0x401000,
+        pkg.ELF64_EHDR_STRUCT.size,
+        0,
+        0,
+        pkg.ELF64_EHDR_STRUCT.size,
+        phentsize,
+        len(phdrs),
+        0,
+        0,
+        0,
+    )
+    return ehdr + b"".join(phdrs) + b"fake-elf64-code"
+
+
+def make_fake_macho64(cputype: int, *, filetype: int = pkg.MH_EXECUTE) -> bytes:
+    """Build a minimal little-endian 64-bit Mach-O header."""
+    hdr = pkg.MACHO64_HDR_STRUCT.pack(pkg.MH_MAGIC_64, cputype, 0, filetype, 0, 0, 0, 0)
+    return hdr + b"fake-macho64-code"
+
+
+def make_fake_pe64(
+    machine: int = 0x8664,
+    *,
+    opt_magic: int = pkg.PE32PLUS_OPT_MAGIC,
+    characteristics: int = pkg.IMAGE_FILE_EXECUTABLE_IMAGE,
+) -> bytes:
+    """Build a minimal PE32+ executable header."""
+    pe_offset = 0x80
+    dos_hdr = bytearray(pe_offset)
+    dos_hdr[0:2] = b"MZ"
+    struct.pack_into("<I", dos_hdr, 0x3C, pe_offset)
+    coff = struct.pack("<HHIIIHH", machine, 1, 0, 0, 0, 240, characteristics)
+    opt = struct.pack("<H", opt_magic) + b"\x00" * 238
+    return bytes(dos_hdr) + b"PE\x00\x00" + coff + opt + b"fake-pe64-code"
+
+
+class PackageNativeBundleTests(unittest.TestCase):
+    def make_fake_flat_prefix(
+        self,
+        root: Path,
+        target: str = "x86_64-linux",
+        *,
+        exe_bytes: bytes | None = None,
+        with_interp: bool = False,
+    ) -> Path:
+        prefix = root / f"stage3-{target}"
+        prefix.mkdir(parents=True, exist_ok=True)
+
+        if exe_bytes is None:
+            if target in pkg.TARGET_ELF_MACHINE:
+                exe_bytes = make_fake_elf64(pkg.TARGET_ELF_MACHINE[target], with_interp=with_interp)
+            elif target in pkg.TARGET_MACHO_CPUTYPE:
+                exe_bytes = make_fake_macho64(pkg.TARGET_MACHO_CPUTYPE[target])
+            elif target in pkg.TARGET_PE_MACHINE:
+                exe_bytes = make_fake_pe64(pkg.TARGET_PE_MACHINE[target])
+            else:
+                raise AssertionError(f"Unhandled target {target}")
+
+        exe_name = "zig.exe" if pkg.is_windows_target(target) else "zig"
+        exe = prefix / exe_name
+        exe.write_bytes(exe_bytes)
+        if not pkg.is_windows_target(target):
+            exe.chmod(0o755)
+
+        (prefix / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+        (prefix / "README.md").write_text("# Zig\n", encoding="utf-8")
+
+        lib_dir = prefix / "lib"
+        for rel in pkg.REQUIRED_COMMON_REL_MEMBERS:
+            if not rel.startswith("lib/"):
+                continue
+            dst = prefix / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(f"// {rel}\n", encoding="utf-8")
+
+        # Native libc headers should be preserved in the full -Dflat lib/ bundle.
+        glibc_hdr = lib_dir / "libc" / "include" / "x86_64-linux-gnu" / "gnu" / "stubs.h"
+        glibc_hdr.parent.mkdir(parents=True, exist_ok=True)
+        glibc_hdr.write_text("/* glibc stubs */\n", encoding="utf-8")
+        return prefix
+
+    def test_packages_wazigc_linux_bundles(self) -> None:
+        version = "0.17.1-wazigc.1"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "dist"
+            for target in ("x86_64-linux", "aarch64-linux"):
+                prefix = self.make_fake_flat_prefix(root, target=target)
+                archive = pkg.package_bundle("wazigc", target, version, prefix, out_dir)
+                bundle_name = f"wazigc-{target}-{version}"
+                self.assertEqual(archive, out_dir / f"{bundle_name}.tar.zst")
+
+                members = pkg.verify_bundle(archive, "wazigc", target, version)
+                self.assertIn(f"{bundle_name}/wazigc", members)
+                self.assertNotIn(f"{bundle_name}/zig", members)
+                self.assertIn(f"{bundle_name}/LICENSE", members)
+                self.assertIn(f"{bundle_name}/README.md", members)
+                self.assertIn(f"{bundle_name}/lib/std/std.zig", members)
+                self.assertIn(f"{bundle_name}/lib/libc/include/x86_64-linux-gnu/gnu/stubs.h", members)
+                self.assertFalse(any(m.startswith(f"{bundle_name}/doc/") for m in members))
+                self.assertEqual(list(out_dir.glob("*.minisig")), [])
+
+    def test_packages_all_five_wazigl_bundles(self) -> None:
+        version = "0.17.1-wazigl.2"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out_dir = root / "dist"
+            for target in pkg.FLAVOR_TARGETS["wazigl"]:
+                prefix = self.make_fake_flat_prefix(root, target=target)
+                archive = pkg.package_bundle("wazigl", target, version, prefix, out_dir)
+                bundle_name = f"wazigl-{target}-{version}"
+                expected_ext = "zip" if target == "x86_64-windows" else "tar.zst"
+                expected_exe = "wazigl.exe" if target == "x86_64-windows" else "wazigl"
+                unrenamed = "zig.exe" if target == "x86_64-windows" else "zig"
+
+                self.assertEqual(archive, out_dir / f"{bundle_name}.{expected_ext}")
+                members = pkg.verify_bundle(archive, "wazigl", target, version)
+                self.assertIn(f"{bundle_name}/{expected_exe}", members)
+                self.assertNotIn(f"{bundle_name}/{unrenamed}", members)
+                self.assertIn(f"{bundle_name}/LICENSE", members)
+                self.assertIn(f"{bundle_name}/README.md", members)
+                self.assertIn(f"{bundle_name}/lib/std/std.zig", members)
+                self.assertEqual(list(out_dir.glob("*.minisig")), [])
+
+    def test_rejects_non_linux_targets_for_wazigc(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_flat_prefix(root, target="aarch64-macos")
+            with self.assertRaisesRegex(ValueError, "Unsupported target 'aarch64-macos' for flavor 'wazigc'"):
+                pkg.package_bundle("wazigc", "aarch64-macos", "0.17.1-wazigc.1", prefix, root / "dist")
+
+    def test_rejects_wrong_elf_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
+            with self.assertRaisesRegex(ValueError, "e_machine mismatch"):
+                pkg.package_bundle("wazigc", "aarch64-linux", "0.17.1-wazigc.1", prefix, root / "dist")
+
+    def test_rejects_dynamically_linked_elf_with_pt_interp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_flat_prefix(root, target="x86_64-linux", with_interp=True)
+            with self.assertRaisesRegex(ValueError, "PT_INTERP"):
+                pkg.package_bundle("wazigl", "x86_64-linux", "0.17.1-wazigl.2", prefix, root / "dist")
+
+    def test_rejects_wrong_macho_architecture(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_flat_prefix(root, target="aarch64-macos")
+            with self.assertRaisesRegex(ValueError, "Mach-O cputype mismatch"):
+                pkg.package_bundle("wazigl", "x86_64-macos", "0.17.1-wazigl.2", prefix, root / "dist")
+
+    def test_rejects_wrong_pe_architecture_and_dll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bad_arch = self.make_fake_flat_prefix(
+                root / "bad_arch",
+                target="x86_64-windows",
+                exe_bytes=make_fake_pe64(machine=0xAA64),
+            )
+            with self.assertRaisesRegex(ValueError, "PE machine mismatch"):
+                pkg.package_bundle("wazigl", "x86_64-windows", "0.17.1-wazigl.2", bad_arch, root / "dist1")
+
+            bad_dll = self.make_fake_flat_prefix(
+                root / "bad_dll",
+                target="x86_64-windows",
+                exe_bytes=make_fake_pe64(characteristics=pkg.IMAGE_FILE_EXECUTABLE_IMAGE | pkg.IMAGE_FILE_DLL),
+            )
+            with self.assertRaisesRegex(ValueError, "not DLL"):
+                pkg.package_bundle("wazigl", "x86_64-windows", "0.17.1-wazigl.2", bad_dll, root / "dist2")
+
+    def test_rejects_unexpected_doc_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
+            (prefix / "doc").mkdir()
+            (prefix / "doc" / "langref.html").write_text("<html/>\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "Unexpected doc/ directory"):
+                pkg.package_bundle("wazigc", "x86_64-linux", "0.17.1-wazigc.1", prefix, root / "dist")
+
+    def test_rejects_leading_v_in_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
+            with self.assertRaisesRegex(ValueError, "must not start with 'v'"):
+                pkg.package_bundle("wazigc", "x86_64-linux", "v0.17.1-wazigc.1", prefix, root / "dist")
+
+    def test_rejects_excluded_testdata_extension_in_lib(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
+            (prefix / "lib" / "std" / "bad.tzif").write_bytes(b"tzif")
+            with self.assertRaisesRegex(ValueError, "Forbidden file extension"):
+                pkg.package_bundle("wazigl", "x86_64-linux", "0.17.1-wazigl.2", prefix, root / "dist")
+
+    def test_rejects_stale_minisig_in_out_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            prefix = self.make_fake_flat_prefix(root, target="x86_64-linux")
+            out_dir = root / "dist"
+            out_dir.mkdir(parents=True)
+            (out_dir / "wazigc-x86_64-linux-0.17.1-wazigc.1.tar.zst.minisig").write_text("sig\n", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "minisig"):
+                pkg.package_bundle("wazigc", "x86_64-linux", "0.17.1-wazigc.1", prefix, out_dir)
+
+
+if __name__ == "__main__":
+    unittest.main()

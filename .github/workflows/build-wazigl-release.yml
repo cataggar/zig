@@ -1,0 +1,752 @@
+name: build-wazigl-release
+
+on:
+  push:
+    tags:
+      - 'v*-wazigl.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and upload assets to (e.g. v0.17.1-wazigl.2)'
+        required: true
+        default: 'v0.17.1-wazigl.2'
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  ZIG_VERSION: "0.17.1"
+  LLVM_VERSION: "22.1.8-p1"
+  GHR_VERSION: "v0.10.2"
+
+jobs:
+  meta:
+    name: "Resolve release metadata"
+    runs-on: ${{ vars.USE_SELF_HOSTED == 'true' && fromJSON('["self-hosted","Linux","X64","ubuntu2604"]') || 'ubuntu-latest' }}
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version_string: ${{ steps.meta.outputs.version_string }}
+    steps:
+      - name: Determine release metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          case "$TAG" in
+            v*-wazigl.*)
+              ;;
+            *)
+              echo "ERROR: Tag '$TAG' must match v*-wazigl.*" >&2
+              exit 1
+              ;;
+          esac
+          VERSION_STRING="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version_string=${VERSION_STRING}" >> "$GITHUB_OUTPUT"
+
+  build-linux:
+    name: "Build Linux wazigl (x86_64 & aarch64)"
+    needs: meta
+    runs-on: ${{ vars.USE_SELF_HOSTED == 'true' && fromJSON('["self-hosted","Linux","X64","ubuntu2604"]') || 'ubuntu-latest' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download host Zig and host Linux LLVM archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64)
+              HOST_ARCH="x86_64"
+              CROSS_ARCH="aarch64"
+              ;;
+            aarch64|arm64)
+              HOST_ARCH="aarch64"
+              CROSS_ARCH="x86_64"
+              ;;
+            *)
+              echo "ERROR: Unsupported Linux runner architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          ZIG_URL="https://github.com/cataggar/zig/releases/download/v${ZIG_VERSION}/zig-${HOST_ARCH}-linux-${ZIG_VERSION}.tar.xz"
+          curl -sSfL "$ZIG_URL" | tar -xJ -C "$RUNNER_TEMP"
+          LLVM_URL="https://github.com/cataggar/llvm/releases/download/llvm-zig-${LLVM_VERSION}/llvm-zig-${LLVM_VERSION}-${HOST_ARCH}-linux.tar.xz"
+          curl -sSfL "$LLVM_URL" | tar -xJ -C "$RUNNER_TEMP"
+          echo "HOST_ARCH=${HOST_ARCH}" >> "$GITHUB_ENV"
+          echo "CROSS_ARCH=${CROSS_ARCH}" >> "$GITHUB_ENV"
+          echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-linux-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
+          echo "HOST_LLVM_PREFIX=$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${HOST_ARCH}-linux" >> "$GITHUB_ENV"
+
+      - name: Build and package static musl Linux wazigl bundles
+        shell: bash
+        run: |
+          set -euxo pipefail
+          VERSION_STRING="${{ needs.meta.outputs.version_string }}"
+          NATIVE_TARGET="${HOST_ARCH}-linux"
+          CROSS_TARGET="${CROSS_ARCH}-linux"
+          rm -rf dist
+
+          # Build stage3-host first so static *-linux-musl targets compile with this branch's
+          # src/libs/musl.zig + lib/c/ (libzigc) rather than upstream 0.17.1's musl file list.
+          ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
+            --prefix "$RUNNER_TEMP/stage3-host" \
+            --search-prefix "$HOST_LLVM_PREFIX" \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
+            -Doptimize=ReleaseFast \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="${ZIG_VERSION}"
+
+          # Build and package native-arch Linux bundle, then free its unpacked LLVM prefix.
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3-host/bin/zig" build \
+            --prefix "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" \
+            --search-prefix "$HOST_LLVM_PREFIX" \
+            -Dtarget="${NATIVE_TARGET}-musl" \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="${VERSION_STRING}"
+
+          python3 scripts/package_native_bundle.py \
+            --flavor wazigl \
+            --target "${NATIVE_TARGET}" \
+            --version "${VERSION_STRING}" \
+            --stage-prefix "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" \
+            --out-dir dist
+          rm -rf "$RUNNER_TEMP/stage3-${NATIVE_TARGET}" "$HOST_LLVM_PREFIX"
+
+          # Download sibling-arch LLVM archive, build, package, and clean up.
+          CROSS_LLVM_URL="https://github.com/cataggar/llvm/releases/download/llvm-zig-${LLVM_VERSION}/llvm-zig-${LLVM_VERSION}-${CROSS_TARGET}.tar.xz"
+          curl -sSfL "$CROSS_LLVM_URL" | tar -xJ -C "$RUNNER_TEMP"
+          CROSS_LLVM_PREFIX="$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${CROSS_TARGET}"
+
+          ZIG_LIB_DIR="$PWD/lib" "$RUNNER_TEMP/stage3-host/bin/zig" build \
+            --prefix "$RUNNER_TEMP/stage3-${CROSS_TARGET}" \
+            --search-prefix "$CROSS_LLVM_PREFIX" \
+            -Dtarget="${CROSS_TARGET}-musl" \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="${VERSION_STRING}"
+
+          python3 scripts/package_native_bundle.py \
+            --flavor wazigl \
+            --target "${CROSS_TARGET}" \
+            --version "${VERSION_STRING}" \
+            --stage-prefix "$RUNNER_TEMP/stage3-${CROSS_TARGET}" \
+            --out-dir dist
+          rm -rf "$RUNNER_TEMP/stage3-${CROSS_TARGET}" "$CROSS_LLVM_PREFIX" "$RUNNER_TEMP/stage3-host"
+          ls -lh "dist/wazigl-x86_64-linux-${VERSION_STRING}.tar.zst" "dist/wazigl-aarch64-linux-${VERSION_STRING}.tar.zst"
+
+      - name: Smoke-test native Linux wazigl
+        shell: bash
+        run: |
+          set -euxo pipefail
+          VERSION_STRING="${{ needs.meta.outputs.version_string }}"
+          NATIVE_TARGET="${HOST_ARCH}-linux"
+          CROSS_TARGET="${CROSS_ARCH}-linux"
+
+          EXTRACT_DIR="$RUNNER_TEMP/extracted wazigl"
+          SMOKE_DIR="$RUNNER_TEMP/smoke-wazigl"
+          rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
+          mkdir -p "$EXTRACT_DIR" "$SMOKE_DIR"
+
+          zstd -dc "dist/wazigl-${NATIVE_TARGET}-${VERSION_STRING}.tar.zst" | tar -C "$EXTRACT_DIR" -xf -
+          WAZIGL_BIN="$EXTRACT_DIR/wazigl-${NATIVE_TARGET}-${VERSION_STRING}/wazigl"
+
+          (
+            cd "$SMOKE_DIR"
+            unset ZIG_LIB_DIR ZIG_GLOBAL_CACHE_DIR ZIG_LOCAL_CACHE_DIR
+            export ZIG_GLOBAL_CACHE_DIR="$SMOKE_DIR/global-cache"
+            export ZIG_LOCAL_CACHE_DIR="$SMOKE_DIR/local-cache"
+
+            ACTUAL_VER="$("$WAZIGL_BIN" version)"
+            echo "Reported version: ${ACTUAL_VER}"
+            test "${ACTUAL_VER}" = "${VERSION_STRING}"
+
+            ENV_OUT="$("$WAZIGL_BIN" env)"
+            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazigl-${NATIVE_TARGET}-${VERSION_STRING}/lib"
+
+            cat > helper.c <<'EOF'
+          #include <stdint.h>
+          #include <stdlib.h>
+          int32_t c_abs(int32_t x) { return abs(x); }
+          EOF
+            "$WAZIGL_BIN" translate-c \
+              -cflags -ffreestanding -- \
+              helper.c > helper_translated.zig
+            grep -q 'pub export fn c_abs' helper_translated.zig
+
+            cat > smoke.zig <<'EOF'
+          const std = @import("std");
+          extern "c" fn c_abs(x: i32) i32;
+          pub fn main() void {
+              std.debug.assert(c_abs(-42) == 42);
+              std.debug.print("wazigl linux smoke ok\n", .{});
+          }
+          test "wazigl bundled test_runner smoke" {
+              try std.testing.expectEqual(@as(i32, 42), c_abs(-42));
+          }
+          EOF
+            "$WAZIGL_BIN" build-exe \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -O ReleaseSafe \
+              -target "${NATIVE_TARGET}-musl" \
+              -femit-bin=smoke
+            ./smoke 2>&1 | grep -Fxq "wazigl linux smoke ok"
+
+            "$WAZIGL_BIN" test \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -target "${NATIVE_TARGET}-musl"
+
+            mkdir -p proj/src
+            cat > proj/build.zig <<'EOF'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              const target = b.standardTargetOptions(.{});
+              const optimize = b.standardOptimizeOption(.{});
+              const exe = b.addExecutable(.{
+                  .name = "hello",
+                  .root_module = b.createModule(.{
+                      .root_source_file = b.path("src/main.zig"),
+                      .target = target,
+                      .optimize = optimize,
+                  }),
+              });
+              b.installArtifact(exe);
+          }
+          EOF
+            cat > proj/src/main.zig <<'EOF'
+          const std = @import("std");
+          pub fn main() void {
+              std.debug.print("wazigl build ok\n", .{});
+          }
+          EOF
+            (
+              cd proj
+              "$WAZIGL_BIN" build -Doptimize=ReleaseSafe
+              ./zig-out/bin/hello 2>&1 | grep -Fxq "wazigl build ok"
+            )
+
+            # Verify cross-compilation to sibling Linux arch (LLVM + C) and WASI P1/P3.
+            "$WAZIGL_BIN" build-exe \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -O ReleaseSafe \
+              -target "${CROSS_TARGET}-musl" \
+              -femit-bin=smoke_cross
+            python3 - "${CROSS_TARGET}" smoke_cross <<'PY'
+          from pathlib import Path
+          import struct, sys
+          data = Path(sys.argv[2]).read_bytes()
+          assert data[:4] == b"\x7fELF", "expected ELF binary"
+          (e_machine,) = struct.unpack_from("<H", data, 18)
+          expected = 183 if sys.argv[1] == "aarch64-linux" else 62
+          assert e_machine == expected, f"expected e_machine={expected}, got {e_machine}"
+          PY
+
+            "$WAZIGL_BIN" build-exe \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -O ReleaseSafe \
+              -target wasm32-wasi \
+              -femit-bin=smoke_wasi.wasm
+            python3 - <<'PY'
+          assert open("smoke_wasi.wasm", "rb").read(4) == b"\x00asm"
+          PY
+
+            cat > smoke_p3.zig <<'EOF'
+          const std = @import("std");
+          pub fn main() void {
+              std.debug.print("wasip3 ok\n", .{});
+          }
+          EOF
+            "$WAZIGL_BIN" build-exe \
+              smoke_p3.zig \
+              -fno-llvm \
+              -target wasm32-wasip3 \
+              -femit-bin=smoke_p3.wasm
+            python3 - <<'PY'
+          assert open("smoke_p3.wasm", "rb").read(8) == b"\x00asm\x0d\x00\x01\x00"
+          PY
+          )
+          rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
+
+      - name: Upload Linux archives
+        uses: actions/upload-artifact@v4
+        with:
+          name: wazigl-linux
+          path: dist/wazigl-*-linux-*.tar.zst
+          retention-days: 7
+
+  build-macos:
+    name: "Build macOS wazigl (${{ matrix.target }})"
+    needs: meta
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-macos
+            can_smoke_test: true
+          - target: x86_64-macos
+            can_smoke_test: false
+    steps:
+      - name: Free disk space and ensure zstd
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /Applications/Xcode_14*.app /Applications/Xcode_15*.app /Applications/Xcode_16.[0-3]*.app 2>/dev/null || true
+          sudo rm -rf /Library/Developer/CoreSimulator ~/Library/Developer/CoreSimulator /Users/runner/Library/Android 2>/dev/null || true
+          if ! command -v zstd >/dev/null 2>&1; then
+            brew install zstd
+          fi
+          df -h
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download host Zig and macOS LLVM archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          HOST_ARCH="$(uname -m)"
+          if [ "$HOST_ARCH" = "arm64" ]; then
+            HOST_ARCH="aarch64"
+          fi
+          ZIG_URL="https://github.com/cataggar/zig/releases/download/v${ZIG_VERSION}/zig-${HOST_ARCH}-macos-${ZIG_VERSION}.tar.xz"
+          curl -sSfL "$ZIG_URL" | tar -xJ -C "$RUNNER_TEMP"
+          echo "HOST_ZIG=$RUNNER_TEMP/zig-${HOST_ARCH}-macos-${ZIG_VERSION}/zig" >> "$GITHUB_ENV"
+
+          LLVM_URL="https://github.com/cataggar/llvm/releases/download/llvm-zig-${LLVM_VERSION}/llvm-zig-${LLVM_VERSION}-${{ matrix.target }}.tar.xz"
+          curl -sSfL "$LLVM_URL" | tar -xJ -C "$RUNNER_TEMP"
+          echo "LLVM_PREFIX=$RUNNER_TEMP/llvm-zig-${LLVM_VERSION}-${{ matrix.target }}" >> "$GITHUB_ENV"
+
+      - name: Build macOS wazigl (${{ matrix.target }})
+        shell: bash
+        run: |
+          set -euxo pipefail
+          VERSION_STRING="${{ needs.meta.outputs.version_string }}"
+          # llvm-zig-22.1.8-p1-*-macos ships target-arch stub libz.a and libzstd.a,
+          # so --search-prefix "$LLVM_PREFIX" works cleanly for both native arm64 and cross x86_64.
+          ZIG_LIB_DIR="$PWD/lib" "$HOST_ZIG" build \
+            --prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
+            --search-prefix "$LLVM_PREFIX" \
+            --maxrss 8000000000 \
+            -Dtarget="${{ matrix.target }}" \
+            -Dcpu=baseline \
+            -Dflat \
+            -Denable-llvm=true \
+            -Dstatic-llvm \
+            -Duse-zig-libcxx \
+            -Doptimize=ReleaseSafe \
+            -Dstrip \
+            -Dno-langref \
+            -Dversion-string="${VERSION_STRING}"
+
+      - name: Package .tar.zst bundle
+        shell: bash
+        run: |
+          set -euxo pipefail
+          VERSION_STRING="${{ needs.meta.outputs.version_string }}"
+          rm -rf dist
+          python3 scripts/package_native_bundle.py \
+            --flavor wazigl \
+            --target "${{ matrix.target }}" \
+            --version "${VERSION_STRING}" \
+            --stage-prefix "$RUNNER_TEMP/stage3-${{ matrix.target }}" \
+            --out-dir dist
+          ls -lh "dist/wazigl-${{ matrix.target }}-${VERSION_STRING}.tar.zst"
+
+      - name: Smoke-test native macOS wazigl
+        if: matrix.can_smoke_test
+        shell: bash
+        run: |
+          set -euxo pipefail
+          VERSION_STRING="${{ needs.meta.outputs.version_string }}"
+          TARGET="${{ matrix.target }}"
+          EXTRACT_DIR="$RUNNER_TEMP/extracted wazigl"
+          SMOKE_DIR="$RUNNER_TEMP/smoke-wazigl"
+          rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
+          mkdir -p "$EXTRACT_DIR" "$SMOKE_DIR"
+
+          zstd -dc "dist/wazigl-${TARGET}-${VERSION_STRING}.tar.zst" | tar -C "$EXTRACT_DIR" -xf -
+          WAZIGL_BIN="$EXTRACT_DIR/wazigl-${TARGET}-${VERSION_STRING}/wazigl"
+
+          (
+            cd "$SMOKE_DIR"
+            unset ZIG_LIB_DIR ZIG_GLOBAL_CACHE_DIR ZIG_LOCAL_CACHE_DIR
+            export ZIG_GLOBAL_CACHE_DIR="$SMOKE_DIR/global-cache"
+            export ZIG_LOCAL_CACHE_DIR="$SMOKE_DIR/local-cache"
+
+            ACTUAL_VER="$("$WAZIGL_BIN" version)"
+            test "${ACTUAL_VER}" = "${VERSION_STRING}"
+
+            ENV_OUT="$("$WAZIGL_BIN" env)"
+            printf '%s\n' "$ENV_OUT" | grep -Fq "/wazigl-${TARGET}-${VERSION_STRING}/lib"
+
+            cat > helper.c <<'EOF'
+          #include <stdint.h>
+          #include <stdlib.h>
+          int32_t c_abs(int32_t x) { return abs(x); }
+          EOF
+            cat > smoke.zig <<'EOF'
+          const std = @import("std");
+          extern "c" fn c_abs(x: i32) i32;
+          pub fn main() void {
+              std.debug.assert(c_abs(-42) == 42);
+              std.debug.print("wazigl macos smoke ok\n", .{});
+          }
+          EOF
+            "$WAZIGL_BIN" build-exe \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -O ReleaseSafe \
+              -femit-bin=smoke
+            ./smoke 2>&1 | grep -Fxq "wazigl macos smoke ok"
+
+            mkdir -p proj/src
+            cat > proj/build.zig <<'EOF'
+          const std = @import("std");
+          pub fn build(b: *std.Build) void {
+              const target = b.standardTargetOptions(.{});
+              const optimize = b.standardOptimizeOption(.{});
+              const exe = b.addExecutable(.{
+                  .name = "hello",
+                  .root_module = b.createModule(.{
+                      .root_source_file = b.path("src/main.zig"),
+                      .target = target,
+                      .optimize = optimize,
+                  }),
+              });
+              b.installArtifact(exe);
+          }
+          EOF
+            cat > proj/src/main.zig <<'EOF'
+          const std = @import("std");
+          pub fn main() void {
+              std.debug.print("wazigl macos build ok\n", .{});
+          }
+          EOF
+            (
+              cd proj
+              "$WAZIGL_BIN" build -Doptimize=ReleaseSafe
+              ./zig-out/bin/hello 2>&1 | grep -Fxq "wazigl macos build ok"
+            )
+
+            "$WAZIGL_BIN" build-exe \
+              smoke.zig \
+              helper.c \
+              -lc \
+              -fllvm \
+              -O ReleaseSafe \
+              -target wasm32-wasi \
+              -femit-bin=smoke_wasi.wasm
+            python3 - <<'PY'
+          assert open("smoke_wasi.wasm", "rb").read(4) == b"\x00asm"
+          PY
+          )
+          rm -rf "$EXTRACT_DIR" "$SMOKE_DIR"
+
+      - name: Upload macOS archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: wazigl-${{ matrix.target }}
+          path: dist/wazigl-${{ matrix.target }}-*.tar.zst
+          retention-days: 7
+
+  build-windows:
+    name: "Build Windows wazigl (x86_64-windows)"
+    needs: meta
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download host Zig and Windows LLVM archive
+        shell: pwsh
+        run: |
+          $zigUrl = "https://github.com/cataggar/zig/releases/download/v$env:ZIG_VERSION/zig-x86_64-windows-$env:ZIG_VERSION.zip"
+          Invoke-WebRequest -Uri $zigUrl -OutFile "$env:RUNNER_TEMP\zig.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\zig.zip" -DestinationPath "$env:RUNNER_TEMP" -Force
+          Remove-Item "$env:RUNNER_TEMP\zig.zip"
+          "HOST_ZIG=$env:RUNNER_TEMP\zig-x86_64-windows-$env:ZIG_VERSION\zig.exe" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+          $llvmUrl = "https://github.com/cataggar/llvm/releases/download/llvm-zig-$env:LLVM_VERSION/llvm-zig-$env:LLVM_VERSION-x86_64-windows-msvc.zip"
+          Invoke-WebRequest -Uri $llvmUrl -OutFile "$env:RUNNER_TEMP\llvm.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP\llvm.zip" -DestinationPath "$env:RUNNER_TEMP" -Force
+          Remove-Item "$env:RUNNER_TEMP\llvm.zip"
+          "LLVM_PREFIX=$env:RUNNER_TEMP\llvm-zig-$env:LLVM_VERSION-x86_64-windows-msvc" | Out-File -FilePath $env:GITHUB_ENV -Append
+
+      - name: Build Windows wazigl (x86_64-windows)
+        shell: pwsh
+        run: |
+          $versionString = "${{ needs.meta.outputs.version_string }}"
+          $stagePrefix = "$env:RUNNER_TEMP\stage3-x86_64-windows"
+          $env:ZIG_LIB_DIR = "$PWD\lib"
+          & $env:HOST_ZIG build `
+            --prefix $stagePrefix `
+            --search-prefix $env:LLVM_PREFIX `
+            --maxrss 8000000000 `
+            -Dtarget=x86_64-windows-msvc `
+            -Dcpu=baseline `
+            -Dflat `
+            -Denable-llvm=true `
+            -Dstatic-llvm `
+            -Duse-zig-libcxx `
+            -Doptimize=ReleaseSafe `
+            -Dstrip `
+            -Dno-langref `
+            -Dversion-string="$versionString"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package .zip bundle and smoke-test Windows wazigl
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $versionString = "${{ needs.meta.outputs.version_string }}"
+          $stagePrefix = "$env:RUNNER_TEMP\stage3-x86_64-windows"
+          if (Test-Path dist) { Remove-Item -Recurse -Force dist }
+
+          python scripts/package_native_bundle.py `
+            --flavor wazigl `
+            --target x86_64-windows `
+            --version "$versionString" `
+            --stage-prefix "$stagePrefix" `
+            --out-dir dist
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $archive = "dist\wazigl-x86_64-windows-$versionString.zip"
+          Get-Item $archive | Format-List
+
+          $extractDir = "$env:RUNNER_TEMP\extracted wazigl"
+          $smokeDir = "$env:RUNNER_TEMP\smoke-wazigl"
+          if (Test-Path $extractDir) { Remove-Item -Recurse -Force $extractDir }
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          New-Item -ItemType Directory -Path $extractDir, $smokeDir | Out-Null
+          Expand-Archive -Path $archive -DestinationPath $extractDir -Force
+          $waziglBin = "$extractDir\wazigl-x86_64-windows-$versionString\wazigl.exe"
+
+          Push-Location $smokeDir
+          try {
+            Remove-Item Env:ZIG_LIB_DIR -ErrorAction SilentlyContinue
+            $env:ZIG_GLOBAL_CACHE_DIR = "$smokeDir\global-cache"
+            $env:ZIG_LOCAL_CACHE_DIR = "$smokeDir\local-cache"
+
+            $actualVer = (& $waziglBin version).Trim()
+            if ($LASTEXITCODE -ne 0 -or $actualVer -ne $versionString) {
+              throw "Unexpected version: '$actualVer' != '$versionString'"
+            }
+
+            @'
+          #include <stdint.h>
+          #include <stdlib.h>
+          int32_t c_abs(int32_t x) { return abs(x); }
+          '@ | Set-Content -Encoding ascii helper.c
+
+            @'
+          const std = @import("std");
+          extern "c" fn c_abs(x: i32) i32;
+          pub fn main() void {
+              std.debug.assert(c_abs(-42) == 42);
+              std.debug.print("wazigl windows smoke ok\n", .{});
+          }
+          '@ | Set-Content -Encoding ascii smoke.zig
+
+            & $waziglBin build-exe smoke.zig helper.c -lc -fllvm -O ReleaseSafe -target x86_64-windows-gnu -femit-bin=smoke.exe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $out = (& .\smoke.exe 2>&1 | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or $out -ne "wazigl windows smoke ok") {
+              throw "Unexpected smoke output: '$out'"
+            }
+
+            & $waziglBin build-exe smoke.zig helper.c -lc -fllvm -O ReleaseSafe -target wasm32-wasi -femit-bin=smoke_wasi.wasm
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            python -c "assert open('smoke_wasi.wasm', 'rb').read(4) == b'\x00asm'"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+            Remove-Item -Recurse -Force $extractDir, $smokeDir -ErrorAction SilentlyContinue
+          }
+
+      - name: Upload Windows archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: wazigl-x86_64-windows
+          path: dist/wazigl-x86_64-windows-*.zip
+          retention-days: 7
+
+  release:
+    name: "Publish ${{ needs.meta.outputs.tag }}"
+    needs: [meta, build-linux, build-macos, build-windows]
+    runs-on: ${{ vars.USE_SELF_HOSTED == 'true' && fromJSON('["self-hosted","Linux","X64","ubuntu2604"]') || 'ubuntu-latest' }}
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Install ghr
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          curl -fsSL https://raw.githubusercontent.com/cataggar/ghr/main/install.sh \
+            | GHR_VERSION="${{ env.GHR_VERSION }}" GHR_NO_PATH_ADD=1 sh
+          export PATH="$HOME/.local/bin:$PATH"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          ghr version
+
+      - name: Create or update GitHub prerelease
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION_STRING: ${{ needs.meta.outputs.version_string }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+
+          shopt -s nullglob
+          MINISIG_FILES=(dist/*.minisig)
+          if [ "${#MINISIG_FILES[@]}" -ne 0 ]; then
+            echo "ERROR: Unexpected .minisig files in dist/: ${MINISIG_FILES[*]}" >&2
+            exit 1
+          fi
+
+          ASSETS=(
+            "dist/wazigl-x86_64-linux-${VERSION_STRING}.tar.zst"
+            "dist/wazigl-aarch64-linux-${VERSION_STRING}.tar.zst"
+            "dist/wazigl-aarch64-macos-${VERSION_STRING}.tar.zst"
+            "dist/wazigl-x86_64-macos-${VERSION_STRING}.tar.zst"
+            "dist/wazigl-x86_64-windows-${VERSION_STRING}.zip"
+          )
+          for asset in "${ASSETS[@]}"; do
+            test -f "$asset"
+          done
+
+          NOTES="Native Zig compiler (\`wazigl\`) compiled from the \`wazig\` branch with LLVM/Clang/LLD (\`${LLVM_VERSION}\`) statically linked in and full \`lib/\`.
+
+          This release publishes unsigned native archives for \`x86_64-linux\`, \`aarch64-linux\`, \`aarch64-macos\`, \`x86_64-macos\` (\`.tar.zst\`), and \`x86_64-windows\` (\`.zip\`), with no \`.minisig\` signature sidecars.
+
+          Install alongside \`zig\`, \`wazig\`, and \`wazigc\` using [ghr](https://github.com/cataggar/ghr):
+
+          \`\`\`sh
+          ghr install ${GITHUB_REPOSITORY}@${TAG} \"?id=cataggar/zig/wazigl\"
+          \`\`\`"
+
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Zig $TAG" \
+              --prerelease \
+              --notes "$NOTES"
+          else
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
+              --title "Zig $TAG" \
+              --prerelease \
+              --draft=false \
+              --notes "$NOTES"
+          fi
+
+          gh release upload "$TAG" "${ASSETS[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber
+
+          EXISTING_ASSETS="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')"
+          while IFS= read -r existing; do
+            [ -z "$existing" ] && continue
+            case "$existing" in
+              wazigl.tar.zst|wazigl.tar.zst.ghr|wazigl.wasm*|*.minisig)
+                gh release delete-asset "$TAG" "$existing" --repo "$GITHUB_REPOSITORY" --yes
+                ;;
+            esac
+          done <<< "$EXISTING_ASSETS"
+
+      - name: Verify ghr install from release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.meta.outputs.tag }}
+          VERSION_STRING: ${{ needs.meta.outputs.version_string }}
+        shell: bash
+        run: |
+          set -euxo pipefail
+          VERIFY_DIR="$RUNNER_TEMP/verify install wazigl"
+          VERIFY_PROJ="$RUNNER_TEMP/verify-proj-wazigl"
+          rm -rf "$VERIFY_DIR" "$VERIFY_PROJ"
+          mkdir -p "$VERIFY_DIR" "$VERIFY_PROJ"
+          export GHR_BIN_DIR="$VERIFY_DIR/ghr home/bin"
+          export GHR_TOOL_DIR="$VERIFY_DIR/ghr home/tools"
+          export GHR_CACHE_DIR="$VERIFY_DIR/ghr home/cache"
+          ghr install "${GITHUB_REPOSITORY}@${TAG}" "?id=cataggar/zig/wazigl"
+          INSTALLED_CMD="$GHR_BIN_DIR/wazigl"
+          (
+            cd "$VERIFY_PROJ"
+            unset ZIG_LIB_DIR ZIG_GLOBAL_CACHE_DIR ZIG_LOCAL_CACHE_DIR
+            export ZIG_GLOBAL_CACHE_DIR="$VERIFY_PROJ/global-cache"
+            export ZIG_LOCAL_CACHE_DIR="$VERIFY_PROJ/local-cache"
+            ACTUAL_VER="$("$INSTALLED_CMD" version)"
+            test "$ACTUAL_VER" = "$VERSION_STRING"
+            cat > helper.c <<'EOF'
+          #include <stdlib.h>
+          int c_abs(int x) { return abs(x); }
+          EOF
+            cat > hello.zig <<'EOF'
+          const std = @import("std");
+          extern "c" fn c_abs(x: c_int) c_int;
+          pub fn main() void {
+              std.debug.assert(c_abs(-42) == 42);
+              std.debug.print("installed wazigl ok\n", .{});
+          }
+          EOF
+            "$INSTALLED_CMD" build-exe hello.zig helper.c -lc -fllvm -O ReleaseSafe -femit-bin=hello
+            ./hello 2>&1 | grep -Fxq "installed wazigl ok"
+          )
+          ghr list --ids | grep -Fxq "cataggar/zig/wazigl"
+          ghr uninstall "cataggar/zig/wazigl"
+          rm -rf "$VERIFY_DIR" "$VERIFY_PROJ"

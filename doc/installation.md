@@ -1,4 +1,4 @@
-# Installing Zig, `wazig`, `wazigl`, and `zigc` Releases
+# Installing Zig, `wazig`, `wazigc`, and `wazigl` Releases
 
 Releases in `cataggar/zig` can be installed using [`ghr`](https://github.com/cataggar/ghr).
 
@@ -24,27 +24,18 @@ ghr install cataggar/zig@v0.17.1 $MINISIGN_PUB
 
 ---
 
-## WebAssembly (`wasm64-wasip3`) Releases (`wazig` and `wazigl`)
+## WebAssembly (`wasm64-wasip3`) Releases (`wazig`)
 
-Pre-built WebAssembly (`wasm64-wasip3`) compiler releases are published in two flavors:
+Pre-built WebAssembly (`wasm64-wasip3`) compiler releases (`v*-wazig.*`) are built with `-Doptimize=ReleaseFast` and Zig's self-hosted backends (without LLVM).
 
-* **`wazig`**: Zig compiler with self-hosted backends (without LLVM).
-* **`wazigl`**: Zig compiler with LLVM, Clang, and LLD statically linked in.
-
-Each release publishes an unsigned `<flavor>.tar.zst` archive (containing `<flavor>.wasm` and a Wasm-focused `lib/` directory at archive root) and a `<flavor>.tar.zst.ghr` manifest sidecar (no `.minisig` files).
+Each release publishes an unsigned `wazig.tar.zst` archive (containing `wazig.wasm` and a Wasm-focused `lib/` directory at archive root) and a `wazig.tar.zst.ghr` manifest sidecar (no `.minisig` files).
 
 ### Installing with `ghr`
 
 Install `wazig` using `ghr` v0.10.2+:
 
 ```sh
-ghr install cataggar/zig@v0.17.1-wazig.1
-```
-
-Or install `wazigl` (with LLVM included):
-
-```sh
-ghr install cataggar/zig@v0.17.1-wazigl.1
+ghr install cataggar/zig@v0.17.1-wazig.2
 ```
 
 Verify the installed CLI shim:
@@ -56,7 +47,7 @@ wazig --help
 
 ### Running Directly with `wasmtime`
 
-To run `wazig.wasm` or `wazigl.wasm` manually with [Wasmtime](https://wasmtime.dev/) after extracting `<flavor>.tar.zst`, mount `<extracted-dir>/lib` at guest `/lib` (pass `--zig-lib-dir` or set `ZIG_LIB_DIR` when cross-compiling against native target headers):
+To run `wazig.wasm` manually with [Wasmtime](https://wasmtime.dev/) after extracting `wazig.tar.zst`, mount `<extracted-dir>/lib` at guest `/lib` (pass `--zig-lib-dir` or set `ZIG_LIB_DIR` when cross-compiling against native target headers):
 
 ```sh
 zstd -dc wazig.tar.zst | tar -C /path/to/wazig -xf -
@@ -78,18 +69,42 @@ wasmtime run \
 
 ---
 
-## Native Linux Self-Hosted Releases (`zigc`)
+## Native Linux Self-Hosted Releases (`wazigc`)
 
-Pre-built native Linux (`x86_64-linux` and `aarch64-linux`) compiler releases (`v*-zigc.*`) are built from the `wazig` branch without LLVM (`-Denable-llvm=false`) using Zig's self-hosted native backends (`-Duse-llvm=false`).
+Pre-built native Linux (`x86_64-linux` and `aarch64-linux`) compiler releases (`v*-wazigc.*`) are built from the `wazig` branch without LLVM (`-Denable-llvm=false`) using Zig's self-hosted native backends (`-Duse-llvm=false`).
 
-Each release publishes unsigned `zigc-x86_64-linux-<version>.tar.zst` and `zigc-aarch64-linux-<version>.tar.zst` archives (containing `zigc`, `lib/`, `LICENSE`, and `README.md`, with no `.minisig` files).
+Each release publishes unsigned `wazigc-x86_64-linux-<version>.tar.zst` and `wazigc-aarch64-linux-<version>.tar.zst` archives (containing `wazigc`, full `lib/`, `LICENSE`, and `README.md`, with no `.minisig` files).
 
-Install `zigc` alongside `zig`, `wazig`, and `wazigl` with `ghr`:
+Install `wazigc` alongside `zig`, `wazig`, and `wazigl` with `ghr`:
 
 ```sh
-ghr install cataggar/zig@v0.17.1-zigc.1 "?id=cataggar/zig/zigc"
-zigc version
-zigc --help
+ghr install cataggar/zig@v0.17.1-wazigc.1 "?id=cataggar/zig/wazigc"
+wazigc version
+wazigc --help
+```
+
+---
+
+## Native Multi-Platform LLVM Releases (`wazigl`)
+
+Pre-built native compiler releases (`v*-wazigl.*`) are built from the `wazig` branch with LLVM, Clang, and LLD statically linked in (`-Denable-llvm=true -Dstatic-llvm`) and full `lib/`. (Earlier WASI `wazigl.wasm` releases are retired in favor of native `wazigl`.)
+
+Each release publishes unsigned archives for:
+
+* `wazigl-x86_64-linux-<version>.tar.zst` (static musl)
+* `wazigl-aarch64-linux-<version>.tar.zst` (static musl)
+* `wazigl-aarch64-macos-<version>.tar.zst`
+* `wazigl-x86_64-macos-<version>.tar.zst`
+* `wazigl-x86_64-windows-<version>.zip`
+
+Each archive contains `wazigl` (`wazigl.exe` on Windows), full `lib/`, `LICENSE`, and `README.md`, with no `.minisig` files.
+
+Install `wazigl` alongside `zig`, `wazig`, and `wazigc` with `ghr`:
+
+```sh
+ghr install cataggar/zig@v0.17.1-wazigl.2 "?id=cataggar/zig/wazigl"
+wazigl version
+wazigl --help
 ```
 
 ---

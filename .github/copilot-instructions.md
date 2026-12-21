@@ -25,14 +25,15 @@ gh auth switch --user ctaggart   # for ctaggart-owned repos
 gh auth switch --user cataggar   # to switch back
 ```
 
-## `wazig`, `wazigl`, and `zigc` release descriptions
+## `wazig`, `wazigc`, and `wazigl` release descriptions
 
-When creating or updating `wazig*` (`v*-wazig.*` and `v*-wazigl.*`) or `zigc` (`v*-zigc.*`) GitHub release descriptions in `cataggar/zig`:
+When creating or updating `wazig*` (`v*-wazig.*`, `v*-wazigc.*`, and `v*-wazigl.*`) GitHub release descriptions in `cataggar/zig`:
 
 - Always include a `### Highlights` section summarizing the key changes in that release, using unquoted `#<number>` (or `owner/repo#<number>`) references so GitHub auto-links them.
-- `wazigl` (`v*-wazigl.*`) release descriptions must link to the matching `wazig` release (e.g., `Includes everything in [v0.17.0-wazig.N](https://github.com/cataggar/zig/releases/tag/v0.17.0-wazig.N), plus LLVM-specific ...:`) and list **only** LLVM/Clang/LLD-specific highlights under `### Highlights`. Do not duplicate general `wazig` items in `wazigl` release descriptions.
-- `wazig` and `wazigl` publish unsigned `<flavor>.tar.zst` (containing `<flavor>.wasm` and `lib/` at archive root) and `<flavor>.tar.zst.ghr` assets, with no `.minisig` files.
-- `zigc` (`v*-zigc.*`) publishes unsigned `zigc-x86_64-linux-<version>.tar.zst` and `zigc-aarch64-linux-<version>.tar.zst` native Linux archives (built without LLVM using Zig's self-hosted native backends, containing `zigc`, full `lib/`, `LICENSE`, and `README.md`), with no `.minisig` files, installed via `ghr install cataggar/zig@<tag> "?id=cataggar/zig/zigc"`.
+- `wazigl` (`v*-wazigl.*`) release descriptions must link to the matching `wazig` release (e.g., `Includes everything in [v0.17.1-wazig.N](https://github.com/cataggar/zig/releases/tag/v0.17.1-wazig.N), plus LLVM-specific ...:`) and list **only** LLVM/Clang/LLD-specific highlights under `### Highlights`. Do not duplicate general `wazig` items in `wazigl` release descriptions.
+- `wazig` (`v*-wazig.*`) publishes unsigned `wazig.tar.zst` (containing `wazig.wasm` built with `-Doptimize=ReleaseFast` and the Wasm-focused `lib/` subset at archive root) and `wazig.tar.zst.ghr` assets, with no `.minisig` files.
+- `wazigc` (`v*-wazigc.*`) publishes unsigned `wazigc-x86_64-linux-<version>.tar.zst` and `wazigc-aarch64-linux-<version>.tar.zst` native Linux archives (built without LLVM using Zig's self-hosted native backends, containing `wazigc`, full `lib/`, `LICENSE`, and `README.md`), with no `.minisig` files, installed via `ghr install cataggar/zig@<tag> "?id=cataggar/zig/wazigc"`.
+- `wazigl` (`v*-wazigl.*`) publishes unsigned native archives (`wazigl-{x86_64-linux,aarch64-linux,aarch64-macos,x86_64-macos}-<version>.tar.zst` and `wazigl-x86_64-windows-<version>.zip`, built with static LLVM/Clang/LLD and full `lib/`, containing `wazigl`/`wazigl.exe`, `lib/`, `LICENSE`, and `README.md`), with no `.minisig` files, installed via `ghr install cataggar/zig@<tag> "?id=cataggar/zig/wazigl"`. (WASI `wazigl.wasm` is retired.)
 
 ## Building
 
